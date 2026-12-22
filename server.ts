@@ -45,7 +45,7 @@ app.post('/api/analyze-match', async (req, res) => {
       `NOTE: This is a sports intelligence briefing, NOT betting advice. Never encourage wagering or gambling.`,
       `Respond entirely in ${outputLang}.`,
       ``,
-      `Match Data (Demonstration Dataset):`,
+      `Match Data (provenance: ${typeof match.source === 'string' ? match.source : 'demo'}):`,
       JSON.stringify(match, null, 2),
       ``,
       `Provide a sharp, objective analytical breakdown including tactical outlook, key statistical edges, odds-implied probability comparison (Crystalbet vs market benchmark), primary uncertainty drivers, and a confidence explanation.`,
@@ -54,7 +54,7 @@ app.post('/api/analyze-match', async (req, res) => {
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       system_instruction:
-        'You are a senior quantitative sports analyst for Crystal Sports Analytics. Write concise, evidence-driven tactical and statistical assessments. Never offer gambling advice or urge wagers. Always acknowledge variance, sample-size limits, and demonstration-data status. Return valid JSON matching the requested schema.',
+        'You are a senior quantitative sports analyst for Crystal Sports Analytics. Write concise, evidence-driven tactical and statistical assessments. Never offer gambling advice or urge wagers. Explicitly respect the supplied data provenance: call data demo only when its source is demo or unknown; do not imply provider verification unless provider provenance is supplied. Always acknowledge variance and sample-size limits. Return valid JSON matching the requested schema.',
       input: promptText,
       store: false,
       response_format: {
