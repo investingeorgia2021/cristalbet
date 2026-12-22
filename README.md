@@ -37,4 +37,4 @@ No live sports-data provider is configured by default. Manual entry and CSV impo
 
 ## Deployment
 
-Run the Express server as a persistent Node.js service, not as a static-only Vite deployment. Attach a persistent disk and set `DATA_DIR` to its mount path. Set `GEMINI_API_KEY` only as a server-side secret. Keep the existing UI's demo-data notice visible until verified provider data is connected.
+Run the Express server as a persistent Node.js service, not as a static-only Vite deployment. Attach a persistent disk and set `DATA_DIR` to its mount path. Set `GEMINI_API_KEY` and `SPORTS_ADMIN_TOKEN` only as server-side secrets. The Data Hub requires the admin token for all write operations; keep it private and never commit it. Keep the existing UI's demo-data notice visible until verified provider data is connected.
