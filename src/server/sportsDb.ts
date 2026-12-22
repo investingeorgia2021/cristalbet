@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Express, Request, Response } from 'express';
@@ -7,10 +7,8 @@ import { randomUUID } from 'node:crypto';
 const dataDir = path.resolve(process.env.DATA_DIR || './data');
 fs.mkdirSync(dataDir, { recursive: true });
 const dbPath = path.resolve(process.env.SQLITE_PATH || path.join(dataDir, 'crystal-sports.sqlite'));
-const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 5000');
+const db = new DatabaseSync(dbPath);
+db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS sports (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
@@ -160,7 +158,8 @@ export function registerSportsApi(app: Express) {
   if([hi,ai,si,ki].some(i=>i<0)) return json(res,400,{error:'Required CSV columns: sport, home, away, kickoff_at.'});
   const li=idx('league','league_name'), sti=idx('status'), hsi=idx('home_score'), asi=idx('away_score');
   const errors:string[]=[]; let imported=0, skipped=0;
-  const insert=db.transaction(()=>{
+  db.exec('BEGIN IMMEDIATE');
+  try {
    for(let n=1;n<rows.length;n++){
     const row=rows[n], get=(i:number)=>i>=0?text(row[i],160):'';
     const sport=get(si).toLowerCase(),home=get(hi),away=get(ai),kickoff=get(ki);
@@ -172,8 +171,8 @@ export function registerSportsApi(app: Express) {
     db.prepare('INSERT INTO matches(id,sport_id,league_id,home_name,away_name,kickoff_at,status,home_score,away_score,source) VALUES(?,?,?,?,?,?,?,?,?,?)')
       .run(randomUUID(),sport,leagueId,home,away,kickoff,status,get(hsi)===''?null:Number(get(hsi)),get(asi)===''?null:Number(get(asi)),'imported'); imported++;
    }
-  });
-  insert();
+   db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
   const id=randomUUID(); db.prepare('INSERT INTO import_runs(id,filename,rows_total,rows_imported,rows_skipped,errors_json) VALUES(?,?,?,?,?,?)').run(id,filename,rows.length-1,imported,skipped,JSON.stringify(errors.slice(0,100)));
   return json(res,200,{importId:id,rowsTotal:rows.length-1,rowsImported:imported,rowsSkipped:skipped,errors:errors.slice(0,100)});
  });
