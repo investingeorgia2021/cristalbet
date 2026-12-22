@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Database, RefreshCw, Plus, Upload, Activity, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 type MatchRow = {
@@ -26,6 +26,8 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
  const [mode,setMode]=useState('prematch');
  const [csv,setCsv]=useState('');
  const [filename,setFilename]=useState('fixtures.csv');
+ const [adminToken,setAdminToken]=useState('');
+ const writeHeaders={'Content-Type':'application/json','Authorization':'Bearer '+adminToken};
 
  const load=useCallback(async()=>{
   setLoading(true);setError('');
@@ -38,10 +40,10 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
  },[]);
  useEffect(()=>{void load();},[load]);
 
- const createMatch=async(e:React.FormEvent)=>{
+ const createMatch=async(e:FormEvent)=>{
   e.preventDefault();setBusy(true);setNotice('');setError('');
   try{
-   const r=await fetch('/api/matches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sportId:sport,homeName:home,awayName:away,kickoffAt:new Date(kickoff).toISOString(),status:mode,source:'manual'})});
+   const r=await fetch('/api/matches',{method:'POST',headers:writeHeaders,body:JSON.stringify({sportId:sport,homeName:home,awayName:away,kickoffAt:new Date(kickoff).toISOString(),status:mode,source:'manual'})});
    const data=await r.json();if(!r.ok)throw new Error(data.error||'Could not save match');
    setHome('');setAway('');setNotice(ka?'მატჩი წარმატებით დაემატა':'Match saved successfully.');await load();
   }catch(e){setError(e instanceof Error?e.message:'Save failed');}
@@ -50,7 +52,7 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
  const importCsv=async()=>{
   setBusy(true);setNotice('');setError('');
   try{
-   const r=await fetch('/api/import/csv',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename,csv})});
+   const r=await fetch('/api/import/csv',{method:'POST',headers:writeHeaders,body:JSON.stringify({filename,csv})});
    const data=await r.json();if(!r.ok)throw new Error(data.error||'Import failed');
    setNotice((ka?'იმპორტი დასრულდა: ':'Import complete: ')+data.rowsImported+' / '+data.rowsTotal+(ka?' ჩანაწერი':' rows imported'));
    setCsv('');await load();
@@ -72,6 +74,10 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
    <div className={panel}><div className="text-xs text-slate-400">{ka?'შენახული მატჩები':'Stored fixtures'}</div><div className="text-3xl font-bold text-white mt-2">{status?.matchCount??'—'}</div></div>
    <div className={panel}><div className="text-xs text-slate-400">{ka?'მონაცემთა პროვაიდერი':'Live data provider'}</div><div className="flex items-center gap-2 mt-3 text-sm font-semibold text-amber-300"><Activity className="w-4 h-4"/>{status?.providersConfigured?(ka?'დაკავშირებულია':'Connected'):(ka?'არ არის დაკავშირებული':'Not connected')}</div></div>
   </div>
+  <section className={panel+' space-y-3'}>
+   <div><h2 className="font-semibold text-white">{ka?'ადმინისტრატორის წვდომა':'Administrator access'}</h2><p className="text-xs text-slate-400 mt-1">{ka?'სერვერზე SPORTS_ADMIN_TOKEN-ის დაყენების შემდეგ შეიყვანე იგივე გასაღები. იგი მხოლოდ ამ გვერდის მეხსიერებაში რჩება.':'Set SPORTS_ADMIN_TOKEN on the server, then enter the same token here. It is kept only in this page state.'}</p></div>
+   <input type="password" autoComplete="off" className={field} value={adminToken} onChange={e=>setAdminToken(e.target.value)} placeholder={ka?'ადმინისტრატორის გასაღები':'Admin token'} />
+  </section>
   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
    <form onSubmit={createMatch} className={panel+' space-y-4'}>
     <div><h2 className="font-semibold text-white">{ka?'მატჩის ხელით დამატება':'Add fixture manually'}</h2><p className="text-xs text-slate-400 mt-1">{ka?'ჩანაწერი შეინახება ლოკალურ SQLite ბაზაში.':'Saved directly to the SQLite database.'}</p></div>
