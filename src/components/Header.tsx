@@ -7,6 +7,7 @@ import {
   Bookmark,
   BarChart3,
   Radio,
+  Database,
 } from 'lucide-react';
 import type { Language, MatchStatus, PageView, SportId } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
@@ -23,6 +24,7 @@ interface HeaderProps {
   onSelectSport: (sport: SportId) => void;
   onSelectStatusMode: (mode: 'prematch' | 'live') => void;
   onOpenAnalytics: () => void;
+  onOpenData: () => void;
   onOpenSaved: () => void;
   onOpenSearch: () => void;
   onToggleLanguage: () => void;
@@ -39,6 +41,7 @@ export function Header({
   onSelectSport,
   onSelectStatusMode,
   onOpenAnalytics,
+  onOpenData,
   onOpenSaved,
   onOpenSearch,
   onToggleLanguage,
@@ -112,6 +115,7 @@ export function Header({
                 </button>
               );
             })}
+            <button type="button" onClick={onOpenData} className={`relative py-2 text-[13px] font-medium whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors duration-150 ${activeView === 'data' ? 'text-sky-300' : 'text-slate-300 hover:text-white'}`}><Database className="w-3.5 h-3.5" aria-hidden="true" />{language === 'ka' ? 'მონაცემები' : 'Data'}{activeView === 'data' && <span className="absolute inset-x-0 -bottom-[17px] h-[2px] bg-gradient-to-r from-sky-400 to-violet-500 rounded-full" />}</button>
             <span className="w-px h-4 bg-slate-700/80 shrink-0" aria-hidden="true" />
             <button
               type="button"
@@ -275,6 +279,7 @@ export function Header({
             </div>
 
             <div className="pt-3 border-t border-slate-800/80 flex items-center gap-2">
+              <button type="button" onClick={() => { onOpenData(); setMobileMenuOpen(false); }} className="flex-1 h-11 rounded-lg bg-[#0C1426] border border-slate-700/60 text-slate-200 text-sm font-medium flex items-center justify-center gap-2"><Database className="w-4 h-4" />{language === 'ka' ? 'მონაცემები' : 'Data'}</button>
               <button
                 type="button"
                 onClick={() => {
