@@ -7,6 +7,8 @@ type MatchRow = {
 };
 type DataStatus = {database:string;path:string;storage:string;sportsCount:number;matchCount:number;providersConfigured:boolean;providerNote:string};
 type OddsRow = {id:string;bookmaker:string;market:string;selection:string;odds:number;captured_at:string;source:string};
+type ImportRun = {id:string;filename:string;rows_total:number;rows_imported:number;rows_skipped:number;created_at:string};
+type Backtest = {sampleSize:number;brierScore:number|null;logLoss:number|null;accuracy:number|null;roi:number|null;note:string};
 
 const panel='rounded-2xl bg-[#080E1C] border border-slate-800/90 p-5 sm:p-6';
 const field='w-full h-10 px-3 rounded-lg bg-[#070D19] border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500';
@@ -34,6 +36,8 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
  const [selection,setSelection]=useState('Home');
  const [oddsValue,setOddsValue]=useState('2.00');
  const [oddsRows,setOddsRows]=useState<OddsRow[]>([]);
+ const [imports,setImports]=useState<ImportRun[]>([]);
+ const [backtest,setBacktest]=useState<Backtest|null>(null);
  const writeHeaders={'Content-Type':'application/json','Authorization':'Bearer '+adminToken};
 
  const load=useCallback(async()=>{
@@ -122,6 +126,19 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
     <button className={button} onClick={()=>void importCsv()} disabled={busy||!csv.trim()}><Upload className="w-4 h-4"/>{ka?'CSV-ის იმპორტი':'Import CSV'}</button>
     <div className="text-[11px] text-slate-500">{ka?'დუბლიკატები ავტომატურად გამოირიცხება.':'Duplicate fixtures are skipped automatically.'}</div>
    </div>
+  </div>
+
+
+  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+   <section className={panel}>
+    <h2 className="font-semibold text-white">{ka?'იმპორტის ისტორია':'Import history'}</h2>
+    <div className="mt-3 space-y-2">{imports.length?imports.slice(0,6).map(run=><div key={run.id} className="flex items-center justify-between gap-3 border-b border-slate-800/70 py-2 text-xs"><div className="min-w-0"><div className="text-slate-200 truncate">{run.filename}</div><div className="text-slate-500 mt-1">{new Date(run.created_at).toLocaleString(ka?'ka-GE':'en-GB')}</div></div><div className="text-right shrink-0"><div className="text-emerald-300">{run.rows_imported} {ka?'დამატებული':'imported'}</div><div className="text-slate-500">{run.rows_skipped} {ka?'გამოტოვებული':'skipped'}</div></div></div>):<p className="text-xs text-slate-500 py-5">{ka?'იმპორტები ჯერ არ არის.':'No imports recorded yet.'}</p>}</div>
+   </section>
+   <section className={panel}>
+    <h2 className="font-semibold text-white">{ka?'პროგნოზების შეფასება':'Prediction evaluation'}</h2>
+    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">{[['N',backtest?.sampleSize??0],['Brier',backtest?.brierScore==null?'—':backtest.brierScore.toFixed(3)],['Log loss',backtest?.logLoss==null?'—':backtest.logLoss.toFixed(3)],['Accuracy',backtest?.accuracy==null?'—':(backtest.accuracy*100).toFixed(1)+'%']].map(([label,value])=><div key={String(label)} className="rounded-xl bg-[#070D19] border border-slate-800 p-3"><div className="text-[10px] text-slate-500">{label}</div><div className="text-lg font-semibold text-white mt-1">{value}</div></div>)}</div>
+    <p className="text-xs text-slate-500 mt-3">{backtest?.note??'No evaluation data available.'}</p>
+   </section>
   </div>
 
   <section className={panel+' space-y-4'}>
