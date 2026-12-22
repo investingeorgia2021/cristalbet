@@ -185,7 +185,7 @@ export function registerSportsApi(app: Express) {
   const hp=pmf(home),ap=pmf(away);let h=0,d=0,a=0,over25=0;
   for(let i=0;i<=maxGoals;i++) for(let j=0;j<=maxGoals;j++){const p=hp[i]*ap[j];if(i>j)h+=p;else if(i===j)d+=p;else a+=p;if(i+j>2.5)over25+=p;}
   const total=h+d+a;
-  return res.json({method:'independent-poisson',input:{homeExpectedGoals:home,awayExpectedGoals:away,maxGoals},probabilities:{homeWin:h/total,draw:d/total,awayWin:a/total,over2_5:over25},caveat:'Exploratory estimate only. Expected-goals inputs must come from verified data; this endpoint is not trained or calibrated until sufficient historical provider data is available.'});
+  return res.json({method:'independent-poisson',input:{homeExpectedGoals:home,awayExpectedGoals:away,maxGoals},probabilities:{homeWin:h/total,draw:d/total,awayWin:a/total,over2_5:over25/total},caveat:'Exploratory estimate only. Expected-goals inputs must come from verified data; this endpoint is not trained or calibrated until sufficient historical provider data is available.'});
  });
  app.post('/api/predictions', (req,res) => {
   const b=req.body??{}, matchId=text(b.matchId,80), model=text(b.model,80), market=text(b.market,50), selection=text(b.selection,80), probability=Number(b.probability);
