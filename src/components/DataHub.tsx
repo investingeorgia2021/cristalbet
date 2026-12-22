@@ -43,9 +43,9 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
  const load=useCallback(async()=>{
   setLoading(true);setError('');
   try{
-   const [s,m]=await Promise.all([fetch('/api/data-status'),fetch('/api/matches')]);
+   const [s,m,i,b]=await Promise.all([fetch('/api/data-status'),fetch('/api/matches'),fetch('/api/import/history'),fetch('/api/analytics/backtest')]);
    if(!s.ok||!m.ok) throw new Error('API unavailable');
-   setStatus(await s.json());setMatches(await m.json());
+   setStatus(await s.json());setMatches(await m.json());if(i.ok)setImports(await i.json());if(b.ok)setBacktest(await b.json());
   }catch(e){setError(e instanceof Error?e.message:'Failed to load API data');}
   finally{setLoading(false);}
  },[]);
