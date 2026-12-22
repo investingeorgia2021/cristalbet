@@ -12,11 +12,6 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
-
 const app = express();
 app.use(express.json({ limit: '6mb' }));
 
@@ -31,6 +26,11 @@ app.post('/api/analyze-match', async (req, res) => {
       });
       return;
     }
+
+    const ai = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { 'User-Agent': 'crystal-sports-analytics' } },
+    });
 
     const { match, language } = req.body ?? {};
     if (!match || !match.homeTeam || !match.awayTeam || !match.league) {
@@ -124,8 +124,8 @@ app.post('/api/analyze-match', async (req, res) => {
     const parsed = JSON.parse(raw);
     res.json({ analysis: parsed, model: 'gemini-helium', generatedAt: new Date().toISOString() });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to generate match analysis.';
-    res.status(500).json({ error: message });
+    console.error('[api/analyze-match] Analysis request failed:', err);
+    res.status(500).json({ error: 'Match analysis is temporarily unavailable. Check the server logs and Gemini configuration.' });
   }
 });
 
