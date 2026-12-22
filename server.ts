@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { registerSportsApi } from './src/server/sportsDb.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,7 +18,10 @@ const ai = new GoogleGenAI({
 });
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '6mb' }));
+
+// Persistent SQLite-backed sports data, manual CRUD, odds history and CSV imports.
+registerSportsApi(app);
 
 app.post('/api/analyze-match', async (req, res) => {
   try {
