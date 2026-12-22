@@ -98,7 +98,7 @@ export function registerSportsApi(app: Express) {
   const id=randomUUID(); try { db.prepare('INSERT INTO teams(id,sport_id,name,short_name) VALUES(?,?,?,?)').run(id,sport,name,short||null); audit.run(randomUUID(),'team',id,'create',JSON.stringify({name})); return json(res,201,{id,sportId:sport,name,shortName:short}); } catch { return json(res,409,{error:'Team already exists for this sport.'}); }
  });
  app.get('/api/matches', (req,res) => {
-  const clauses:string[]=[]; const args:unknown[]=[];
+  const clauses:string[]=[]; const args:any[]=[];
   for (const key of ['sport_id','league_id','status'] as const) { const v=text(req.query[key],80); if(v){clauses.push(key+'=?');args.push(v);} }
   const from=text(req.query.from,40),to=text(req.query.to,40);
   if(from&&validDate(from)){clauses.push('kickoff_at>=?');args.push(from);}
@@ -120,7 +120,7 @@ export function registerSportsApi(app: Express) {
   const current=db.prepare('SELECT * FROM matches WHERE id=?').get(req.params.id) as Record<string,unknown>|undefined;
   if(!current) return json(res,404,{error:'Match not found.'});
   const b=req.body??{}, fields:Record<string,string>={homeName:'home_name',awayName:'away_name',kickoffAt:'kickoff_at',status:'status',venue:'venue',round:'round',homeScore:'home_score',awayScore:'away_score',leagueId:'league_id'};
-  const sets:string[]=[], vals:unknown[]=[];
+  const sets:string[]=[], vals:any[]=[];
   for(const [key,col] of Object.entries(fields)) if(Object.hasOwn(b,key)){
    const value=b[key]; if((key==='homeScore'||key==='awayScore') && value!==null && (!Number.isInteger(value)||value<0)) return json(res,400,{error:'Scores must be non-negative integers.'});
    if(key==='status'&&!['prematch','live','finished','postponed','cancelled'].includes(value)) return json(res,400,{error:'Invalid match status.'});
