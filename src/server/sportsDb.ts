@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 const dataDir = path.resolve(process.env.DATA_DIR || './data');
 fs.mkdirSync(dataDir, { recursive: true });
 const dbPath = path.resolve(process.env.SQLITE_PATH || path.join(dataDir, 'crystal-sports.sqlite'));
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
@@ -192,7 +193,7 @@ export function registerSportsApi(app: Express) {
   if(!matchId||!model||!market||!selection||!Number.isFinite(probability)||probability<0||probability>1) return json(res,400,{error:'matchId, model, market, selection and probability (0..1) are required.'});
   if(!db.prepare('SELECT 1 FROM matches WHERE id=?').get(matchId)) return json(res,404,{error:'Match not found.'});
   const id=randomUUID(); db.prepare('INSERT INTO predictions(id,match_id,model,market,selection,probability,confidence,source) VALUES(?,?,?,?,?,?,?,?)')
-   .run(id,matchId,model,market,selection,probability,text(b.confidence,20)||null,['manual','imported','provider','demo'].includes(b.source)?b.source:'provider');
+   .run(id,matchId,model,market,selection,probability,text(b.confidence,20)||null,['manual','imported','provider','demo'].includes(b.source)?b.source:'manual');
   return json(res,201,{id,matchId,model,market,selection,probability});
  });
  app.patch('/api/predictions/:id/settle', (req,res) => {
