@@ -67,7 +67,7 @@ const audit = db.prepare('INSERT INTO audit_log(id,entity,entity_id,action,detai
 function requireAdmin(req: Request, res: Response, next: () => void) {
  const expected = process.env.SPORTS_ADMIN_TOKEN;
  if (!expected) return json(res, 503, { error: 'Write access is disabled. Configure SPORTS_ADMIN_TOKEN on the server.' });
- const supplied = req.header('authorization')?.replace(/^Bearer\\s+/i, '') ?? '';
+ const supplied = req.header('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
  const a = Buffer.from(supplied), b = Buffer.from(expected);
  if (a.length !== b.length || !timingSafeEqual(a, b)) return json(res, 401, { error: 'Valid admin token required for data changes.' });
  next();
