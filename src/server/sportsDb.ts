@@ -80,7 +80,6 @@ function parseCsv(input: string): string[][] {
 }
 
 export function registerSportsApi(app: Express) {
- app.get('/api/health', (_req,res,next) => next());
  app.get('/api/sports', (_req,res) => res.json(db.prepare('SELECT id,name FROM sports ORDER BY name').all()));
  app.get('/api/leagues', (req,res) => {
   const sport = text(req.query.sport,60);
@@ -179,6 +178,25 @@ export function registerSportsApi(app: Express) {
   return json(res,200,{importId:id,rowsTotal:rows.length-1,rowsImported:imported,rowsSkipped:skipped,errors:errors.slice(0,100)});
  });
  app.get('/api/import/history', (_req,res)=>res.json(db.prepare('SELECT * FROM import_runs ORDER BY created_at DESC LIMIT 100').all()));
+ app.post('/api/predictions', (req,res) => {
+  const b=req.body??{}, matchId=text(b.matchId,80), model=text(b.model,80), market=text(b.market,50), selection=text(b.selection,80), probability=Number(b.probability);
+  if(!matchId||!model||!market||!selection||!Number.isFinite(probability)||probability<0||probability>1) return json(res,400,{error:'matchId, model, market, selection and probability (0..1) are required.'});
+  if(!db.prepare('SELECT 1 FROM matches WHERE id=?').get(matchId)) return json(res,404,{error:'Match not found.'});
+  const id=randomUUID(); db.prepare('INSERT INTO predictions(id,match_id,model,market,selection,probability,confidence,source) VALUES(?,?,?,?,?,?,?,?)')
+   .run(id,matchId,model,market,selection,probability,text(b.confidence,20)||null,['manual','imported','provider','demo'].includes(b.source)?b.source:'provider');
+  return json(res,201,{id,matchId,model,market,selection,probability});
+ });
+ app.patch('/api/predictions/:id/settle', (req,res) => {
+  const outcome=text(req.body?.outcome,20).toLowerCase();
+  if(!['hit','miss','push'].includes(outcome)) return json(res,400,{error:'outcome must be hit, miss or push.'});
+  const result=db.prepare('UPDATE predictions SET settled_outcome=?,settled_at=CURRENT_TIMESTAMP WHERE id=?').run(outcome,req.params.id);
+  if(!result.changes) return json(res,404,{error:'Prediction not found.'});
+  return res.json({ok:true,id:req.params.id,outcome});
+ });
+ app.get('/api/predictions', (req,res) => {
+  const matchId=text(req.query.matchId,80);
+  res.json(matchId?db.prepare('SELECT * FROM predictions WHERE match_id=? ORDER BY created_at DESC').all(matchId):db.prepare('SELECT * FROM predictions ORDER BY created_at DESC LIMIT 500').all());
+ });
  app.get('/api/analytics/backtest', (_req,res)=>{
   const settled=db.prepare('SELECT probability, settled_outcome FROM predictions WHERE settled_outcome IS NOT NULL').all() as {probability:number;settled_outcome:string}[];
   if(!settled.length) return res.json({sampleSize:0,brierScore:null,logLoss:null,accuracy:null,roi:null,note:'No settled real predictions yet. Demo and unsettled records are excluded.'});
