@@ -218,7 +218,7 @@ export function registerSportsApi(app: Express) {
   res.json(matchId?db.prepare('SELECT * FROM predictions WHERE match_id=? ORDER BY created_at DESC').all(matchId):db.prepare('SELECT * FROM predictions ORDER BY created_at DESC LIMIT 500').all());
  });
  app.get('/api/analytics/backtest', (_req,res)=>{
-  const settled=db.prepare('SELECT probability, settled_outcome FROM predictions WHERE settled_outcome IN ('hit','miss') AND source != 'demo'').all() as {probability:number;settled_outcome:string}[];
+  const settled=db.prepare("SELECT probability, settled_outcome FROM predictions WHERE settled_outcome IN ('hit','miss') AND source != 'demo'").all() as {probability:number;settled_outcome:string}[];
   if(!settled.length) return res.json({sampleSize:0,brierScore:null,logLoss:null,accuracy:null,roi:null,note:'No settled real predictions yet. Demo and unsettled records are excluded.'});
   const brier=settled.reduce((s,p)=>s+(p.probability-(p.settled_outcome==='hit'?1:0))**2,0)/settled.length;
   const logLoss=settled.reduce((s,p)=>s-Math.log(Math.max(1e-12,Math.min(1-1e-12,p.settled_outcome==='hit'?p.probability:1-p.probability)),0)/settled.length;
