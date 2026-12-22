@@ -177,6 +177,16 @@ export function registerSportsApi(app: Express) {
   return json(res,200,{importId:id,rowsTotal:rows.length-1,rowsImported:imported,rowsSkipped:skipped,errors:errors.slice(0,100)});
  });
  app.get('/api/import/history', (_req,res)=>res.json(db.prepare('SELECT * FROM import_runs ORDER BY created_at DESC LIMIT 100').all()));
+ app.post('/api/predictions/estimate', (req,res) => {
+  const home=Number(req.body?.homeExpectedGoals), away=Number(req.body?.awayExpectedGoals);
+  const maxGoals=Math.max(6,Math.min(15,Math.floor(Number(req.body?.maxGoals)||10)));
+  if(!Number.isFinite(home)||!Number.isFinite(away)||home<0||away<0||home>8||away>8) return json(res,400,{error:'homeExpectedGoals and awayExpectedGoals must be between 0 and 8.'});
+  const pmf=(lambda:number)=>{const values=[Math.exp(-lambda)];for(let k=1;k<=maxGoals;k++)values[k]=values[k-1]*lambda/k;return values;};
+  const hp=pmf(home),ap=pmf(away);let h=0,d=0,a=0,over25=0;
+  for(let i=0;i<=maxGoals;i++) for(let j=0;j<=maxGoals;j++){const p=hp[i]*ap[j];if(i>j)h+=p;else if(i===j)d+=p;else a+=p;if(i+j>2.5)over25+=p;}
+  const total=h+d+a;
+  return res.json({method:'independent-poisson',input:{homeExpectedGoals:home,awayExpectedGoals:away,maxGoals},probabilities:{homeWin:h/total,draw:d/total,awayWin:a/total,over2_5:over25},caveat:'Exploratory estimate only. Expected-goals inputs must come from verified data; this endpoint is not trained or calibrated until sufficient historical provider data is available.'});
+ });
  app.post('/api/predictions', (req,res) => {
   const b=req.body??{}, matchId=text(b.matchId,80), model=text(b.model,80), market=text(b.market,50), selection=text(b.selection,80), probability=Number(b.probability);
   if(!matchId||!model||!market||!selection||!Number.isFinite(probability)||probability<0||probability>1) return json(res,400,{error:'matchId, model, market, selection and probability (0..1) are required.'});
@@ -197,7 +207,7 @@ export function registerSportsApi(app: Express) {
   res.json(matchId?db.prepare('SELECT * FROM predictions WHERE match_id=? ORDER BY created_at DESC').all(matchId):db.prepare('SELECT * FROM predictions ORDER BY created_at DESC LIMIT 500').all());
  });
  app.get('/api/analytics/backtest', (_req,res)=>{
-  const settled=db.prepare('SELECT probability, settled_outcome FROM predictions WHERE settled_outcome IS NOT NULL').all() as {probability:number;settled_outcome:string}[];
+  const settled=db.prepare('SELECT probability, settled_outcome FROM predictions WHERE settled_outcome IN ('hit','miss') AND source != 'demo'').all() as {probability:number;settled_outcome:string}[];
   if(!settled.length) return res.json({sampleSize:0,brierScore:null,logLoss:null,accuracy:null,roi:null,note:'No settled real predictions yet. Demo and unsettled records are excluded.'});
   const brier=settled.reduce((s,p)=>s+(p.probability-(p.settled_outcome==='hit'?1:0))**2,0)/settled.length;
   const logLoss=settled.reduce((s,p)=>s-Math.log(Math.max(1e-12,Math.min(1-1e-12,p.settled_outcome==='hit'?p.probability:1-p.probability)),0)/settled.length;
