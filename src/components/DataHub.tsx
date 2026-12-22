@@ -122,6 +122,7 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
    <div className={panel+' space-y-4'}>
     <div><h2 className="font-semibold text-white">{ka?'CSV იმპორტი':'CSV import'}</h2><p className="text-xs text-slate-400 mt-1">{ka?'სავალდებულო სვეტები: sport, home, away, kickoff_at.':'Required columns: sport, home, away, kickoff_at.'}</p></div>
     <input className={field} value={filename} onChange={e=>setFilename(e.target.value)} aria-label="Filename"/>
+    <label className="block text-xs text-slate-400">{ka?'CSV ფაილის არჩევა':'Choose a CSV file'}<input className={field+' mt-1'} type="file" accept=".csv,text/csv" onChange={async e=>{const file=e.target.files?.[0];if(!file)return;setFilename(file.name);setCsv(await file.text());}} /></label>
     <textarea className={field+' h-36 py-2 resize-y font-mono text-xs'} value={csv} onChange={e=>setCsv(e.target.value)} placeholder={'sport,home,away,kickoff_at\nfootball,Team A,Team B,2026-12-24T18:00:00Z'}/>
     <button className={button} onClick={()=>void importCsv()} disabled={busy||!csv.trim()}><Upload className="w-4 h-4"/>{ka?'CSV-ის იმპორტი':'Import CSV'}</button>
     <div className="text-[11px] text-slate-500">{ka?'დუბლიკატები ავტომატურად გამოირიცხება.':'Duplicate fixtures are skipped automatically.'}</div>
