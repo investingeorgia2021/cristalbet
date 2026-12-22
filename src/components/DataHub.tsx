@@ -6,6 +6,7 @@ type MatchRow = {
  kickoff_at:string; status:string; home_score?:number|null; away_score?:number|null; source:string;
 };
 type DataStatus = {database:string;path:string;storage:string;sportsCount:number;matchCount:number;providersConfigured:boolean;providerNote:string};
+type OddsRow = {id:string;bookmaker:string;market:string;selection:string;odds:number;captured_at:string;source:string};
 
 const panel='rounded-2xl bg-[#080E1C] border border-slate-800/90 p-5 sm:p-6';
 const field='w-full h-10 px-3 rounded-lg bg-[#070D19] border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500';
@@ -27,6 +28,12 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
  const [csv,setCsv]=useState('');
  const [filename,setFilename]=useState('fixtures.csv');
  const [adminToken,setAdminToken]=useState('');
+ const [selectedMatchId,setSelectedMatchId]=useState('');
+ const [bookmaker,setBookmaker]=useState('Crystalbet');
+ const [oddsMarket,setOddsMarket]=useState('1X2');
+ const [selection,setSelection]=useState('Home');
+ const [oddsValue,setOddsValue]=useState('2.00');
+ const [oddsRows,setOddsRows]=useState<OddsRow[]>([]);
  const writeHeaders={'Content-Type':'application/json','Authorization':'Bearer '+adminToken};
 
  const load=useCallback(async()=>{
@@ -39,6 +46,16 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
   finally{setLoading(false);}
  },[]);
  useEffect(()=>{void load();},[load]);
+ useEffect(()=>{if(!selectedMatchId){setOddsRows([]);return;} fetch('/api/matches/'+encodeURIComponent(selectedMatchId)+'/odds').then(r=>r.ok?r.json():[]).then(setOddsRows).catch(()=>setOddsRows([]));},[selectedMatchId,matches.length]);
+ const saveOdds=async(e:FormEvent)=>{
+  e.preventDefault();setBusy(true);setNotice('');setError('');
+  try{
+   const r=await fetch('/api/matches/'+encodeURIComponent(selectedMatchId)+'/odds',{method:'POST',headers:writeHeaders,body:JSON.stringify({bookmaker,market:oddsMarket,selection,odds:Number(oddsValue),source:'manual'})});
+   const data=await r.json();if(!r.ok)throw new Error(data.error||'Could not save odds');
+   setNotice(ka?'კოეფიციენტი შენახულია.':'Odds snapshot saved.');setOddsRows(await (await fetch('/api/matches/'+encodeURIComponent(selectedMatchId)+'/odds')).json());
+  }catch(e){setError(e instanceof Error?e.message:'Odds save failed');}
+  finally{setBusy(false);}
+ };
 
  const createMatch=async(e:FormEvent)=>{
   e.preventDefault();setBusy(true);setNotice('');setError('');
@@ -95,6 +112,19 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
     <div className="text-[11px] text-slate-500">{ka?'დუბლიკატები ავტომატურად გამოირიცხება.':'Duplicate fixtures are skipped automatically.'}</div>
    </div>
   </div>
+
+  <section className={panel+' space-y-4'}>
+   <div><h2 className="font-semibold text-white">{ka?'კოეფიციენტების ისტორია':'Bookmaker odds snapshots'}</h2><p className="text-xs text-slate-400 mt-1">{ka?'Crystalbet და სხვა ბუკმეკერები ინახება ცალ-ცალკე, დროის ნიშნულით.':'Crystalbet and benchmark bookmakers are stored separately with timestamps.'}</p></div>
+   <form onSubmit={saveOdds} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+    <select className={field} value={selectedMatchId} onChange={e=>setSelectedMatchId(e.target.value)} required><option value="">{ka?'აირჩიე მატჩი':'Select fixture'}</option>{matches.map(m=><option key={m.id} value={m.id}>{m.home_name} vs {m.away_name}</option>)}</select>
+    <input className={field} value={bookmaker} onChange={e=>setBookmaker(e.target.value)} placeholder="Bookmaker" required/>
+    <select className={field} value={oddsMarket} onChange={e=>setOddsMarket(e.target.value)}><option>1X2</option><option>Totals</option><option>BTTS</option><option>Handicap</option><option>Moneyline</option></select>
+    <input className={field} value={selection} onChange={e=>setSelection(e.target.value)} placeholder="Selection (Home/Draw/Away)" required/>
+    <div className="flex gap-2"><input className={field} type="number" min="1.01" step="0.01" value={oddsValue} onChange={e=>setOddsValue(e.target.value)} required/><button className={button} disabled={busy||!selectedMatchId}><Plus className="w-4 h-4"/>{ka?'შენახვა':'Save'}</button></div>
+   </form>
+   {oddsRows.length>0?<div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr className="text-left text-xs text-slate-500 border-b border-slate-800"><th className="py-2 pr-3">Bookmaker</th><th className="py-2 px-3">Market</th><th className="py-2 px-3">Selection</th><th className="py-2 px-3">Odds</th><th className="py-2 pl-3">Captured</th></tr></thead><tbody>{oddsRows.map(o=><tr key={o.id} className="border-b border-slate-800/60"><td className="py-2 pr-3 text-white">{o.bookmaker}</td><td className="py-2 px-3 text-slate-300">{o.market}</td><td className="py-2 px-3 text-slate-300">{o.selection}</td><td className="py-2 px-3 font-mono text-sky-300">{o.odds.toFixed(2)}</td><td className="py-2 pl-3 text-xs text-slate-400">{new Date(o.captured_at).toLocaleString(ka?'ka-GE':'en-GB')}</td></tr>)}</tbody></table></div>:<p className="text-xs text-slate-500">{ka?'ამ მატჩისთვის კოეფიციენტების ისტორია ჯერ არ არის.':'No odds snapshots recorded for this fixture yet.'}</p>}
+  </section>
+
   <section className={panel}>
    <div className="flex items-center justify-between gap-3 mb-4"><div><h2 className="font-semibold text-white">{ka?'ბაზაში არსებული მატჩები':'Database fixtures'}</h2><p className="text-xs text-slate-400 mt-1">{ka?'ბოლო 500 ჩანაწერი':'Latest 500 records'}</p></div><span className="text-xs text-slate-400">{matches.length} {ka?'მატჩი':'fixtures'}</span></div>
    {loading?<div className="text-sm text-slate-400 py-8 text-center">{ka?'იტვირთება...':'Loading...'}</div>:matches.length===0?<div className="text-sm text-slate-400 py-8 text-center">{ka?'ბაზაში მატჩები ჯერ არ არის. დაამატე ხელით ან CSV-ით.':'No fixtures in the database yet. Add one manually or import a CSV.'}</div>:
