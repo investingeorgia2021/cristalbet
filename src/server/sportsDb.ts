@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Express, Request, Response } from 'express';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 const dataDir = path.resolve(process.env.DATA_DIR || './data');
 fs.mkdirSync(dataDir, { recursive: true });
@@ -64,6 +64,14 @@ const json = (res: Response, status: number, body: unknown) => res.status(status
 const text = (v: unknown, max = 200) => typeof v === 'string' ? v.trim().slice(0,max) : '';
 const validDate = (v: string) => !Number.isNaN(Date.parse(v));
 const audit = db.prepare('INSERT INTO audit_log(id,entity,entity_id,action,details_json) VALUES(?,?,?,?,?)');
+function requireAdmin(req: Request, res: Response, next: () => void) {
+ const expected = process.env.SPORTS_ADMIN_TOKEN;
+ if (!expected) return json(res, 503, { error: 'Write access is disabled. Configure SPORTS_ADMIN_TOKEN on the server.' });
+ const supplied = req.header('authorization')?.replace(/^Bearer\\s+/i, '') ?? '';
+ const a = Buffer.from(supplied), b = Buffer.from(expected);
+ if (a.length !== b.length || !timingSafeEqual(a, b)) return json(res, 401, { error: 'Valid admin token required for data changes.' });
+ next();
+}
 
 function parseCsv(input: string): string[][] {
  const rows: string[][] = []; let row: string[] = []; let cell = ''; let quoted = false;
@@ -84,7 +92,7 @@ export function registerSportsApi(app: Express) {
   const sport = text(req.query.sport,60);
   res.json(sport ? db.prepare('SELECT * FROM leagues WHERE sport_id=? ORDER BY name').all(sport) : db.prepare('SELECT * FROM leagues ORDER BY name').all());
  });
- app.post('/api/leagues', (req,res) => {
+ app.post('/api/leagues', requireAdmin, (req,res) => {
   const sport=text(req.body?.sportId,60), name=text(req.body?.name,120), country=text(req.body?.country,80);
   if(!sport || !name || !db.prepare('SELECT 1 FROM sports WHERE id=?').get(sport)) return json(res,400,{error:'Valid sportId and league name are required.'});
   const id=randomUUID(); try { db.prepare('INSERT INTO leagues(id,sport_id,name,country) VALUES(?,?,?,?)').run(id,sport,name,country||null); audit.run(randomUUID(),'league',id,'create',JSON.stringify({name})); return json(res,201,{id,sportId:sport,name,country}); } catch { return json(res,409,{error:'League already exists for this sport.'}); }
@@ -93,7 +101,7 @@ export function registerSportsApi(app: Express) {
   const sport=text(req.query.sport,60);
   res.json(sport ? db.prepare('SELECT * FROM teams WHERE sport_id=? ORDER BY name').all(sport) : db.prepare('SELECT * FROM teams ORDER BY name').all());
  });
- app.post('/api/teams', (req,res) => {
+ app.post('/api/teams', requireAdmin, (req,res) => {
   const sport=text(req.body?.sportId,60), name=text(req.body?.name,120), short=text(req.body?.shortName,30);
   if(!sport || !name || !db.prepare('SELECT 1 FROM sports WHERE id=?').get(sport)) return json(res,400,{error:'Valid sportId and team name are required.'});
   const id=randomUUID(); try { db.prepare('INSERT INTO teams(id,sport_id,name,short_name) VALUES(?,?,?,?)').run(id,sport,name,short||null); audit.run(randomUUID(),'team',id,'create',JSON.stringify({name})); return json(res,201,{id,sportId:sport,name,shortName:short}); } catch { return json(res,409,{error:'Team already exists for this sport.'}); }
@@ -108,7 +116,7 @@ export function registerSportsApi(app: Express) {
   const sql='SELECT m.*, l.name AS league_name, s.name AS sport_name FROM matches m LEFT JOIN leagues l ON l.id=m.league_id LEFT JOIN sports s ON s.id=m.sport_id '+(clauses.length?'WHERE '+clauses.join(' AND '):'')+' ORDER BY kickoff_at DESC LIMIT 500';
   res.json(db.prepare(sql).all(...args));
  });
- app.post('/api/matches', (req,res) => {
+ app.post('/api/matches', requireAdmin, (req,res) => {
   const b=req.body??{}, sport=text(b.sportId,60), home=text(b.homeName,120), away=text(b.awayName,120), kickoff=text(b.kickoffAt,40), status=text(b.status,20)||'prematch';
   if(!sport||!home||!away||!validDate(kickoff)||!db.prepare('SELECT 1 FROM sports WHERE id=?').get(sport)) return json(res,400,{error:'sportId, homeName, awayName and valid kickoffAt are required.'});
   if(!['prematch','live','finished','postponed','cancelled'].includes(status)) return json(res,400,{error:'Invalid match status.'});
@@ -117,7 +125,7 @@ export function registerSportsApi(app: Express) {
    .run(id,sport,text(b.leagueId,80)||null,home,away,kickoff,status,Number.isInteger(b.homeScore)?b.homeScore:null,Number.isInteger(b.awayScore)?b.awayScore:null,text(b.venue,160)||null,text(b.round,80)||null,['manual','imported','provider','demo'].includes(b.source)?b.source:'manual',text(b.sourceRef,160)||null);
   audit.run(randomUUID(),'match',id,'create',JSON.stringify({home,away})); return json(res,201,db.prepare('SELECT * FROM matches WHERE id=?').get(id));
  });
- app.patch('/api/matches/:id', (req,res) => {
+ app.patch('/api/matches/:id', requireAdmin, (req,res) => {
   const current=db.prepare('SELECT * FROM matches WHERE id=?').get(req.params.id) as Record<string,unknown>|undefined;
   if(!current) return json(res,404,{error:'Match not found.'});
   const b=req.body??{}, fields:Record<string,string>={homeName:'home_name',awayName:'away_name',kickoffAt:'kickoff_at',status:'status',venue:'venue',round:'round',homeScore:'home_score',awayScore:'away_score',leagueId:'league_id'};
@@ -134,13 +142,13 @@ export function registerSportsApi(app: Express) {
   audit.run(randomUUID(),'match',req.params.id,'update',JSON.stringify(b));
   return res.json(db.prepare('SELECT * FROM matches WHERE id=?').get(req.params.id));
  });
- app.delete('/api/matches/:id', (req,res) => {
+ app.delete('/api/matches/:id', requireAdmin, (req,res) => {
   const info=db.prepare('DELETE FROM matches WHERE id=?').run(req.params.id);
   if(!info.changes) return json(res,404,{error:'Match not found.'});
   audit.run(randomUUID(),'match',req.params.id,'delete','{}'); return res.status(204).end();
  });
  app.get('/api/matches/:id/odds', (req,res) => res.json(db.prepare('SELECT * FROM odds WHERE match_id=? ORDER BY captured_at DESC').all(req.params.id)));
- app.post('/api/matches/:id/odds', (req,res) => {
+ app.post('/api/matches/:id/odds', requireAdmin, (req,res) => {
   if(!db.prepare('SELECT 1 FROM matches WHERE id=?').get(req.params.id)) return json(res,404,{error:'Match not found.'});
   const b=req.body??{}, bookmaker=text(b.bookmaker,80),market=text(b.market,50),selection=text(b.selection,80),value=Number(b.odds);
   if(!bookmaker||!market||!selection||!Number.isFinite(value)||value<=1) return json(res,400,{error:'bookmaker, market, selection and odds > 1 are required.'});
@@ -148,7 +156,7 @@ export function registerSportsApi(app: Express) {
   db.prepare('INSERT INTO odds(id,match_id,bookmaker,market,selection,odds,source) VALUES(?,?,?,?,?,?,?)').run(id,req.params.id,bookmaker,market,selection,value,source);
   return json(res,201,{id,matchId:req.params.id,bookmaker,market,selection,odds:value,source});
  });
- app.post('/api/import/csv', (req,res) => {
+ app.post('/api/import/csv', requireAdmin, (req,res) => {
   const csv=typeof req.body?.csv==='string'?req.body.csv:'';
   const filename=text(req.body?.filename,180)||'upload.csv';
   if(!csv||csv.length>5_000_000) return json(res,400,{error:'CSV content is required (maximum 5 MB).'});
@@ -169,8 +177,10 @@ export function registerSportsApi(app: Express) {
     const leagueName=get(li); let leagueId:string|null=null;
     if(leagueName){const found=db.prepare('SELECT id FROM leagues WHERE sport_id=? AND name=?').get(sport,leagueName) as {id:string}|undefined; leagueId=found?.id??null;}
     const status=get(sti)||'prematch'; if(!['prematch','live','finished','postponed','cancelled'].includes(status)){skipped++;errors.push('Row '+(n+1)+': invalid status.');continue;}
+    const homeScore=get(hsi)===''?null:Number(get(hsi)), awayScore=get(asi)===''?null:Number(get(asi));
+    if ((homeScore!==null && (!Number.isInteger(homeScore)||homeScore<0)) || (awayScore!==null && (!Number.isInteger(awayScore)||awayScore<0))) { skipped++; errors.push('Row '+(n+1)+': scores must be non-negative integers.'); continue; }
     db.prepare('INSERT INTO matches(id,sport_id,league_id,home_name,away_name,kickoff_at,status,home_score,away_score,source) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(randomUUID(),sport,leagueId,home,away,kickoff,status,get(hsi)===''?null:Number(get(hsi)),get(asi)===''?null:Number(get(asi)),'imported'); imported++;
+      .run(randomUUID(),sport,leagueId,home,away,kickoff,status,homeScore,awayScore,'imported'); imported++;
    }
    db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -178,7 +188,7 @@ export function registerSportsApi(app: Express) {
   return json(res,200,{importId:id,rowsTotal:rows.length-1,rowsImported:imported,rowsSkipped:skipped,errors:errors.slice(0,100)});
  });
  app.get('/api/import/history', (_req,res)=>res.json(db.prepare('SELECT * FROM import_runs ORDER BY created_at DESC LIMIT 100').all()));
- app.post('/api/predictions/estimate', (req,res) => {
+ app.post('/api/predictions/estimate', requireAdmin, (req,res) => {
   const home=Number(req.body?.homeExpectedGoals), away=Number(req.body?.awayExpectedGoals);
   const maxGoals=Math.max(6,Math.min(15,Math.floor(Number(req.body?.maxGoals)||10)));
   if(!Number.isFinite(home)||!Number.isFinite(away)||home<0||away<0||home>8||away>8) return json(res,400,{error:'homeExpectedGoals and awayExpectedGoals must be between 0 and 8.'});
@@ -188,7 +198,7 @@ export function registerSportsApi(app: Express) {
   const total=h+d+a;
   return res.json({method:'independent-poisson',input:{homeExpectedGoals:home,awayExpectedGoals:away,maxGoals},probabilities:{homeWin:h/total,draw:d/total,awayWin:a/total,over2_5:over25/total},caveat:'Exploratory estimate only. Expected-goals inputs must come from verified data; this endpoint is not trained or calibrated until sufficient historical provider data is available.'});
  });
- app.post('/api/predictions', (req,res) => {
+ app.post('/api/predictions', requireAdmin, (req,res) => {
   const b=req.body??{}, matchId=text(b.matchId,80), model=text(b.model,80), market=text(b.market,50), selection=text(b.selection,80), probability=Number(b.probability);
   if(!matchId||!model||!market||!selection||!Number.isFinite(probability)||probability<0||probability>1) return json(res,400,{error:'matchId, model, market, selection and probability (0..1) are required.'});
   if(!db.prepare('SELECT 1 FROM matches WHERE id=?').get(matchId)) return json(res,404,{error:'Match not found.'});
@@ -196,7 +206,7 @@ export function registerSportsApi(app: Express) {
    .run(id,matchId,model,market,selection,probability,text(b.confidence,20)||null,['manual','imported','provider','demo'].includes(b.source)?b.source:'manual');
   return json(res,201,{id,matchId,model,market,selection,probability});
  });
- app.patch('/api/predictions/:id/settle', (req,res) => {
+ app.patch('/api/predictions/:id/settle', requireAdmin, (req,res) => {
   const outcome=text(req.body?.outcome,20).toLowerCase();
   if(!['hit','miss','push'].includes(outcome)) return json(res,400,{error:'outcome must be hit, miss or push.'});
   const result=db.prepare('UPDATE predictions SET settled_outcome=?,settled_at=CURRENT_TIMESTAMP WHERE id=?').run(outcome,req.params.id);
