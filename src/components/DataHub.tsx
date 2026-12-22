@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Database, RefreshCw, Plus, Upload, Activity, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Database, RefreshCw, Plus, Upload, Activity, AlertCircle, CheckCircle2, Trash2 } from 'lucide-react';
 
 type MatchRow = {
  id:string; sport_id:string; league_name?:string|null; home_name:string; away_name:string;
@@ -65,6 +65,17 @@ export function DataHub({ language }: { language:'en'|'ka' }) {
    setHome('');setAway('');setNotice(ka?'მატჩი წარმატებით დაემატა':'Match saved successfully.');await load();
   }catch(e){setError(e instanceof Error?e.message:'Save failed');}
   finally{setBusy(false);}
+ };
+ const updateStatus=async(id:string,status:string)=>{
+  setBusy(true);setError('');setNotice('');
+  try{const r=await fetch('/api/matches/'+encodeURIComponent(id),{method:'PATCH',headers:writeHeaders,body:JSON.stringify({status})});const d=await r.json();if(!r.ok)throw new Error(d.error||'Update failed');setNotice(ka?'მატჩის სტატუსი განახლდა.':'Fixture status updated.');await load();}
+  catch(e){setError(e instanceof Error?e.message:'Update failed');}finally{setBusy(false);}
+ };
+ const deleteMatch=async(id:string)=>{
+  if(!window.confirm(ka?'ნამდვილად გსურს მატჩის წაშლა?':'Delete this fixture permanently?'))return;
+  setBusy(true);setError('');setNotice('');
+  try{const r=await fetch('/api/matches/'+encodeURIComponent(id),{method:'DELETE',headers:writeHeaders});if(!r.ok){const d=await r.json();throw new Error(d.error||'Delete failed');}setNotice(ka?'მატჩი წაიშალა.':'Fixture deleted.');if(selectedMatchId===id)setSelectedMatchId('');await load();}
+  catch(e){setError(e instanceof Error?e.message:'Delete failed');}finally{setBusy(false);}
  };
  const importCsv=async()=>{
   setBusy(true);setNotice('');setError('');
