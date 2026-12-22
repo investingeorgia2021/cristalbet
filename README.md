@@ -4,7 +4,7 @@ Crystal Sports Analytics is a sports-data research and analytics application. It
 
 ## Local development
 
-- Node.js 22.5+ (22 LTS recommended)
+- Node.js 22.13+ (22 LTS recommended)
 - `npm install`
 - Copy `.env.example` to `.env` and set `GEMINI_API_KEY` to enable AI match analysis.
 - `npm run dev`
