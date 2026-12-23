@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { db } from './db.ts';
+import { db, normalizeName } from './db.ts';
 import { computeTrueClv } from './sportModels.ts';
 
 export interface ModelVersionRecord {
@@ -93,7 +93,7 @@ export function listModelVersions(sportId?: string, marketType?: string): ModelV
   return rows.map(mapVersionRow);
 }
 
-// Register a candidate model version and promote ONLY when validation/holdout Log Loss improves
+// Register a candidate model version and promote ONLY using validation-set metrics & quality gates (never holdout!)
 export function registerCandidateModelVersion(input: {
   sportId: string;
   marketType: string;
@@ -111,6 +111,12 @@ export function registerCandidateModelVersion(input: {
   holdoutBrier: number | null;
   holdoutEce: number | null;
   holdoutAccuracy: number | null;
+  activeValLogLossOnSameSet?: number | null;
+  baselineValLogLoss?: number | null;
+  valEce?: number | null;
+  minTrainSize?: number;
+  minValSize?: number;
+  minHoldoutSize?: number;
 }): { record: ModelVersionRecord; promoted: boolean } {
   const currentActive = getActiveModelVersion(input.sportId, input.marketType, input.leagueFilter);
   const maxRow = db
@@ -121,26 +127,60 @@ export function registerCandidateModelVersion(input: {
   const nextVer = (maxRow.v ?? 0) + 1;
   const tag = `${input.sportId}-${input.marketType}-${input.leagueFilter}-v${nextVer}-${Date.now().toString(36).slice(-4)}`;
 
+  const minTrain = input.minTrainSize ?? 30;
+  const minVal = input.minValSize ?? 12;
+  const minHoldout = input.minHoldoutSize ?? 12;
+
   let promoted = false;
   let promotionStatus: 'active' | 'rejected' = 'rejected';
   let reason = '';
 
-  const candMetric = input.holdoutLogLoss ?? input.valLogLoss;
-  const prevMetric = currentActive ? (currentActive.holdoutLogLoss ?? currentActive.valLogLoss) : null;
+  const candValLl = input.valLogLoss;
+  const samplesOk =
+    input.trainSize >= minTrain &&
+    input.validationSize >= minVal &&
+    input.holdoutSize >= minHoldout;
+  const valLlValid = candValLl !== null && Number.isFinite(candValLl) && candValLl > 0;
+  const eceOk = input.valEce === undefined || input.valEce === null || (Number.isFinite(input.valEce) && input.valEce <= 0.35);
+  const beatsBaseline =
+    input.baselineValLogLoss === undefined ||
+    input.baselineValLogLoss === null ||
+    (valLlValid && candValLl < input.baselineValLogLoss - 0.0005);
 
-  if (!currentActive) {
-    promoted = true;
-    promotionStatus = 'active';
-    reason = `Initial promoted version (holdout Log Loss ${candMetric !== null ? candMetric.toFixed(4) : 'N/A'}, n=${input.holdoutSize}).`;
-  } else if (candMetric !== null && prevMetric !== null && candMetric < prevMetric - 0.0005) {
-    promoted = true;
-    promotionStatus = 'active';
-    const delta = (prevMetric - candMetric).toFixed(4);
-    reason = `Promoted: out-of-sample Log Loss improved by ${delta} (${prevMetric.toFixed(4)} → ${candMetric.toFixed(4)}) over ${currentActive.versionTag}.`;
+  if (!samplesOk) {
+    reason = `Rejected: insufficient split sizes (train=${input.trainSize}/${minTrain}, val=${input.validationSize}/${minVal}, holdout=${input.holdoutSize}/${minHoldout}).`;
+  } else if (!valLlValid) {
+    reason = 'Rejected: candidate validation Log Loss is missing or non-finite.';
+  } else if (!eceOk) {
+    reason = `Rejected: validation ECE (${input.valEce?.toFixed(4)}) exceeds maximum allowed threshold (0.3500).`;
+  } else if (!currentActive) {
+    if (!beatsBaseline) {
+      reason = `Rejected initial candidate: validation Log Loss (${candValLl.toFixed(4)}) did not beat naive baseline (${input.baselineValLogLoss!.toFixed(4)}) by >= 0.0005.`;
+    } else {
+      promoted = true;
+      promotionStatus = 'active';
+      const baseNote =
+        input.baselineValLogLoss !== undefined && input.baselineValLogLoss !== null
+          ? ` vs baseline ${input.baselineValLogLoss.toFixed(4)}`
+          : '';
+      reason = `Promoted initial version after passing quality gates (validation Log Loss ${candValLl.toFixed(4)}${baseNote}, train=${input.trainSize}, val=${input.validationSize}, holdout=${input.holdoutSize} reserved strictly for reporting).`;
+    }
   } else {
-    promoted = false;
-    promotionStatus = 'rejected';
-    reason = `Kept ${currentActive.versionTag} active: candidate Log Loss (${candMetric !== null ? candMetric.toFixed(4) : 'N/A'}) did not beat active (${prevMetric !== null ? prevMetric.toFixed(4) : 'N/A'}) by >= 0.0005.`;
+    const prevValMetric = input.activeValLogLossOnSameSet ?? currentActive.valLogLoss;
+    if (prevValMetric !== null && Number.isFinite(prevValMetric) && candValLl < prevValMetric - 0.0005) {
+      if (!beatsBaseline) {
+        reason = `Rejected: candidate (${candValLl.toFixed(4)}) did not beat naive baseline (${input.baselineValLogLoss!.toFixed(4)}).`;
+      } else {
+        promoted = true;
+        promotionStatus = 'active';
+        const delta = (prevValMetric - candValLl).toFixed(4);
+        reason = `Promoted: validation Log Loss improved by ${delta} (${prevValMetric.toFixed(4)} → ${candValLl.toFixed(4)}) over ${currentActive.versionTag} on the same validation window. Holdout kept strictly for independent reporting.`;
+      }
+    } else {
+      promoted = false;
+      promotionStatus = 'rejected';
+      reason = `Kept ${currentActive.versionTag} active: candidate validation Log Loss (${candValLl.toFixed(4)}) did not beat active (${prevValMetric !== null ? prevValMetric.toFixed(4) : 'N/A'}) by >= 0.0005.`;
+    }
   }
 
   const id = randomUUID();
@@ -281,6 +321,7 @@ export interface TrackedPredictionInput {
   homeTeam: string;
   awayTeam: string;
   kickoffAt?: string | null;
+  predictedAt?: string;
   marketType: string;
   probabilities: { home: number; draw: number; away: number };
   mostLikelyOutcome: 'home' | 'draw' | 'away';
@@ -298,13 +339,18 @@ export interface TrackedPredictionInput {
 
 export function recordTrackedPrediction(input: TrackedPredictionInput) {
   const id = randomUUID();
+  const predictedAt =
+    input.predictedAt && Number.isFinite(Date.parse(input.predictedAt))
+      ? new Date(Date.parse(input.predictedAt)).toISOString()
+      : new Date().toISOString();
+
   db.prepare(`
     INSERT INTO prediction_tracking(
-      id, match_id, sport_id, league_name, home_team, away_team, kickoff_at, market_type,
+      id, match_id, sport_id, league_name, home_team, away_team, kickoff_at, market_type, predicted_at,
       probabilities_json, most_likely_outcome, models_used_json, model_version_tag,
       ensemble_weights_json, odds_snapshot_json, crystalbet_odds_json,
       confidence_level, confidence_score, confidence_factors_json, data_quality_score, source_type
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     input.matchId ?? null,
@@ -314,6 +360,7 @@ export function recordTrackedPrediction(input: TrackedPredictionInput) {
     input.awayTeam,
     input.kickoffAt ?? null,
     input.marketType,
+    predictedAt,
     JSON.stringify(input.probabilities),
     input.mostLikelyOutcome,
     JSON.stringify(input.modelsUsed),
@@ -330,23 +377,37 @@ export function recordTrackedPrediction(input: TrackedPredictionInput) {
   return db.prepare('SELECT * FROM prediction_tracking WHERE id = ?').get(id);
 }
 
-// Attach actual results ONLY to unsettled rows — never modifies original forecast fields (trigger enforced)
+// Attach actual results ONLY to unsettled rows that match sport/teams and kicked off at/after prediction time
 export function settleTrackedPredictions(): { settled: number; skipped: number } {
   const unsettled = db
     .prepare(`
-      SELECT pt.id, pt.match_id, pt.probabilities_json, pt.crystalbet_odds_json, pt.odds_snapshot_json,
-             hm.home_score, hm.away_score, hm.status
+      SELECT pt.id, pt.match_id, pt.sport_id AS pt_sport_id, pt.home_team AS pt_home, pt.away_team AS pt_away,
+             pt.market_type, pt.predicted_at, pt.probabilities_json, pt.crystalbet_odds_json, pt.odds_snapshot_json,
+             hm.sport_id AS hm_sport_id, hm.home_team_norm, hm.away_team_norm, hm.kickoff_at AS hm_kickoff_at,
+             hm.home_score, hm.away_score, hm.status, hm.source_type AS hm_source_type
       FROM prediction_tracking pt
       JOIN historical_matches hm ON hm.id = pt.match_id
-      WHERE pt.settled_at IS NULL AND hm.status = 'finished'
-        AND hm.home_score IS NOT NULL AND hm.away_score IS NOT NULL
+      WHERE pt.settled_at IS NULL
+        AND hm.status = 'finished'
+        AND hm.source_type != 'demo'
+        AND hm.home_score IS NOT NULL
+        AND hm.away_score IS NOT NULL
     `)
     .all() as Array<{
     id: string;
     match_id: string;
+    pt_sport_id: string;
+    pt_home: string;
+    pt_away: string;
+    market_type: string;
+    predicted_at: string;
     probabilities_json: string;
     crystalbet_odds_json: string | null;
     odds_snapshot_json: string | null;
+    hm_sport_id: string;
+    home_team_norm: string;
+    away_team_norm: string;
+    hm_kickoff_at: string;
     home_score: number;
     away_score: number;
   }>;
@@ -355,17 +416,38 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
   let skipped = 0;
   const updateStmt = db.prepare(`
     UPDATE prediction_tracking
-    SET actual_outcome = ?, actual_score = ?, settled_at = CURRENT_TIMESTAMP,
+    SET actual_outcome = ?, actual_score = ?, settled_at = ?,
         brier_error = ?, log_loss_error = ?, clv_pct = ?
-    WHERE id = ?
+    WHERE id = ? AND settled_at IS NULL
   `);
 
   for (const row of unsettled) {
     try {
+      const ptSport = row.pt_sport_id.toLowerCase() === 'ice-hockey' ? 'hockey' : row.pt_sport_id.toLowerCase();
+      const hmSport = row.hm_sport_id.toLowerCase() === 'ice-hockey' ? 'hockey' : row.hm_sport_id.toLowerCase();
+      if (
+        ptSport !== hmSport ||
+        normalizeName(row.pt_home) !== row.home_team_norm ||
+        normalizeName(row.pt_away) !== row.away_team_norm
+      ) {
+        skipped++;
+        continue;
+      }
+
+      // Prevent retroactively settling a forecast against a match that already kicked off before prediction creation
+      const koMs = Date.parse(row.hm_kickoff_at);
+      const predMs = Date.parse(row.predicted_at);
+      if (!Number.isFinite(koMs) || !Number.isFinite(predMs) || koMs < predMs) {
+        skipped++;
+        continue;
+      }
+
       const probs = JSON.parse(row.probabilities_json) as { home: number; draw: number; away: number };
-      const pH = probs.home / 100;
-      const pD = probs.draw / 100;
-      const pA = probs.away / 100;
+      const sumRaw = (probs.home ?? 0) + (probs.draw ?? 0) + (probs.away ?? 0);
+      const scale = sumRaw <= 1.5 ? 1 : 100;
+      const pH = (probs.home ?? 0) / scale;
+      const pD = (probs.draw ?? 0) / scale;
+      const pA = (probs.away ?? 0) / scale;
       const actual: 'home' | 'draw' | 'away' =
         row.home_score > row.away_score ? 'home' : row.home_score < row.away_score ? 'away' : 'draw';
       const yH = actual === 'home' ? 1 : 0;
@@ -375,41 +457,68 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
       const pAct = Math.max(1e-6, Math.min(1 - 1e-6, actual === 'home' ? pH : actual === 'draw' ? pD : pA));
       const logLoss = Number((-Math.log(pAct)).toFixed(4));
 
-      // Compute true CLV if Crystalbet or closing benchmark odds exist in historical_odds
+      // Compute true CLV ONLY when real Crystalbet closing odds (with closing_at and complete market legs) exist — never fall back to current_*!
       let clvPct: number | null = null;
       const cbSnap = row.crystalbet_odds_json
         ? (JSON.parse(row.crystalbet_odds_json) as { homeOdds?: number | null })
         : null;
-      const closing = db
-        .prepare(`
-          SELECT closing_home, closing_draw, closing_away, current_home, current_draw, current_away
-          FROM historical_odds
-          WHERE match_id = ? AND market_type = '1X2'
-          ORDER BY is_crystalbet DESC, updated_at DESC LIMIT 1
-        `)
-        .get(row.match_id) as
-        | {
-            closing_home: number | null;
-            closing_draw: number | null;
-            closing_away: number | null;
-            current_home: number | null;
-            current_draw: number | null;
-            current_away: number | null;
+      if (cbSnap?.homeOdds && cbSnap.homeOdds > 1) {
+        const closing = db
+          .prepare(`
+            SELECT market_type, closing_home, closing_draw, closing_away, opening_at, closing_at
+            FROM historical_odds
+            WHERE match_id = ?
+              AND market_type = ?
+              AND odds_phase = 'prematch'
+              AND source_type != 'demo'
+              AND is_crystalbet = 1
+              AND closing_at IS NOT NULL
+              AND closing_home IS NOT NULL AND closing_home > 1
+              AND closing_away IS NOT NULL AND closing_away > 1
+            ORDER BY closing_at DESC LIMIT 1
+          `)
+          .get(row.match_id, row.market_type) as
+          | {
+              market_type: string;
+              closing_home: number;
+              closing_draw: number | null;
+              closing_away: number;
+              opening_at: string | null;
+              closing_at: string;
+            }
+          | undefined;
+
+        if (closing) {
+          const openMs = closing.opening_at ? Date.parse(closing.opening_at) : null;
+          const closeMs = Date.parse(closing.closing_at);
+          const timeValid = Number.isFinite(closeMs) && (openMs === null || (Number.isFinite(openMs) && closeMs >= openMs));
+          if (timeValid) {
+            if (closing.market_type === '1X2') {
+              if (closing.closing_draw !== null && closing.closing_draw > 1) {
+                const sum = 1 / closing.closing_home + 1 / closing.closing_draw + 1 / closing.closing_away;
+                const fairCloseH = (1 / closing.closing_home) / sum;
+                clvPct = computeTrueClv({ openingOdds: cbSnap.homeOdds, closingFairProb: fairCloseH }).clvPct;
+              }
+            } else {
+              const sum = 1 / closing.closing_home + 1 / closing.closing_away;
+              const fairCloseH = (1 / closing.closing_home) / sum;
+              clvPct = computeTrueClv({ openingOdds: cbSnap.homeOdds, closingFairProb: fairCloseH }).clvPct;
+            }
           }
-        | undefined;
-      if (cbSnap?.homeOdds && closing) {
-        const ch = closing.closing_home ?? closing.current_home;
-        const cd = closing.closing_draw ?? closing.current_draw;
-        const ca = closing.closing_away ?? closing.current_away;
-        if (ch && ca && ch > 1 && ca > 1) {
-          const sum = 1 / ch + (cd && cd > 1 ? 1 / cd : 0) + 1 / ca;
-          const fairCloseH = (1 / ch) / sum;
-          clvPct = computeTrueClv({ openingOdds: cbSnap.homeOdds, closingFairProb: fairCloseH }).clvPct;
         }
       }
 
-      updateStmt.run(actual, `${row.home_score}-${row.away_score}`, brier, logLoss, clvPct, row.id);
-      settled++;
+      const info = updateStmt.run(
+        actual,
+        `${row.home_score}-${row.away_score}`,
+        new Date().toISOString(),
+        brier,
+        logLoss,
+        clvPct,
+        row.id
+      );
+      if (info.changes > 0) settled++;
+      else skipped++;
     } catch {
       skipped++;
     }

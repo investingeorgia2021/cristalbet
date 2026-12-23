@@ -1761,7 +1761,8 @@ function loadOddsByMatchMap(bookmakerScope: 'all' | 'crystalbet' | 'benchmark') 
              COALESCE(ho.closing_home, ho.current_home, ho.opening_home) AS h_odds,
              COALESCE(ho.closing_draw, ho.current_draw, ho.opening_draw) AS d_odds,
              COALESCE(ho.closing_away, ho.current_away, ho.opening_away) AS a_odds,
-             ho.opening_home, ho.closing_home
+             ho.opening_home, ho.opening_draw, ho.opening_away, ho.opening_at,
+             ho.closing_home, ho.closing_draw, ho.closing_away, ho.closing_at
       FROM historical_odds ho
       JOIN bookmakers b ON b.id = ho.bookmaker_id
       WHERE ho.source_type != 'demo' AND ho.odds_phase = 'prematch' AND ho.market_type = '1X2' ${oddsScopeClause}
@@ -1775,7 +1776,13 @@ function loadOddsByMatchMap(bookmakerScope: 'all' | 'crystalbet' | 'benchmark') 
     d_odds: number | null;
     a_odds: number | null;
     opening_home: number | null;
+    opening_draw: number | null;
+    opening_away: number | null;
+    opening_at: string | null;
     closing_home: number | null;
+    closing_draw: number | null;
+    closing_away: number | null;
+    closing_at: string | null;
   }>;
 
   const map = new Map<string, (typeof rows)[number]>();
@@ -2094,10 +2101,37 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
             : chosen.sel === 'away' && mCalc.fairAway !== null
             ? mCalc.fairAway
             : 1 / chosen.odds;
-        // Fix Bug #5: Compute true CLV when opening & closing home odds exist; otherwise record null instead of mislabeling edge as CLV
-        if (chosen.sel === 'home' && oddsRow.opening_home && oddsRow.closing_home && mCalc.fairHome !== null) {
-          const trueClv = computeTrueClv({ openingOdds: oddsRow.opening_home, closingFairProb: mCalc.fairHome });
-          clvDelta = trueClv.clvPct;
+        // Compute true CLV ONLY from complete real opening & closing snapshots with valid timestamps (never mixing current_*)
+        const clvOpenMs = oddsRow.opening_at ? Date.parse(oddsRow.opening_at) : NaN;
+        const clvCloseMs = oddsRow.closing_at ? Date.parse(oddsRow.closing_at) : NaN;
+        const hasValidClosingPair =
+          chosen.sel === 'home' &&
+          Number.isFinite(clvOpenMs) &&
+          Number.isFinite(clvCloseMs) &&
+          clvCloseMs >= clvOpenMs &&
+          oddsRow.opening_home !== null &&
+          oddsRow.opening_home > 1 &&
+          oddsRow.opening_away !== null &&
+          oddsRow.opening_away > 1 &&
+          oddsRow.closing_home !== null &&
+          oddsRow.closing_home > 1 &&
+          oddsRow.closing_away !== null &&
+          oddsRow.closing_away > 1 &&
+          (!allowDraw ||
+            (oddsRow.opening_draw !== null &&
+              oddsRow.opening_draw > 1 &&
+              oddsRow.closing_draw !== null &&
+              oddsRow.closing_draw > 1));
+        if (hasValidClosingPair) {
+          const closeSum =
+            1 / oddsRow.closing_home! +
+            (allowDraw ? 1 / oddsRow.closing_draw! : 0) +
+            1 / oddsRow.closing_away!;
+          const fairCloseH = (1 / oddsRow.closing_home!) / closeSum;
+          clvDelta = computeTrueClv({
+            openingOdds: oddsRow.opening_home,
+            closingFairProb: fairCloseH,
+          }).clvPct;
         } else {
           clvDelta = null;
         }

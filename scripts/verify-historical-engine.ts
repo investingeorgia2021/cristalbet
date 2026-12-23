@@ -241,19 +241,28 @@ async function main() {
     assert.ok(mkts.markets.some((m: { market: string }) => m.market === 'AH'));
     assert.ok(mkts.markets.some((m: { market: string }) => m.market === 'CS'));
 
-    // Rolling Time-Series CV & Pruning
+    // Rolling Time-Series CV & Pruning (verify disjoint chronological separation)
     const rolling = await (await fetch(`${base}/api/historical/backtest/rolling?sport=football&folds=4`)).json();
     assert.ok(rolling.folds.length >= 2, 'Expected expanding time-series CV folds');
+    for (const f of rolling.folds) {
+      assert.ok(Date.parse(f.trainTo) <= Date.parse(f.valFrom), 'CV train must end before val starts');
+      assert.ok(Date.parse(f.valTo) <= Date.parse(f.testFrom), 'CV val must end before test starts');
+      assert.ok(f.sampleSize > 0 && Number.isFinite(f.ensembleLogLoss) && Number.isFinite(f.ensembleBrier));
+    }
     assert.ok(rolling.prunedEnsemble.activeModels.length >= 1, 'Expected >=1 active model in pruned ensemble');
 
-    // Controlled Retrain -> v1 promoted, second identical run -> rejected (no improvement)
+    // Controlled Retrain -> v1 promoted (only after beating uniform baseline on val), second identical run -> rejected
     const rt1Res = await fetch(`${base}/api/historical/models/retrain`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
       body: JSON.stringify({ sportId: 'football' }),
     });
     const rt1 = await rt1Res.json();
-    assert.equal(rt1.promoted, true, 'First candidate version must be promoted');
+    assert.equal(rt1Res.status, 200);
+    assert.equal(rt1.version.validationSize >= 12, true);
+    assert.equal(rt1.version.holdoutSize >= 12, true);
+    assert.equal(rt1.version.trainSize >= 30, true);
+    assert.equal(rt1.promoted, true, `Initial candidate should be promoted when beating uniform baseline (reason: ${rt1.version.promotionReason})`);
 
     const rt2Res = await fetch(`${base}/api/historical/models/retrain`, {
       method: 'POST',
@@ -263,7 +272,7 @@ async function main() {
     const rt2 = await rt2Res.json();
     assert.equal(rt2.promoted, false, 'Identical candidate must NOT overwrite active version');
 
-    // Manual rollback to v2 (rejected) then back to v1 verifies rollback mechanism cleanly
+    // Manual rollback verifies rollback mechanism cleanly
     const rbRes = await fetch(`${base}/api/historical/models/rollback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
@@ -271,7 +280,29 @@ async function main() {
     });
     assert.equal(rbRes.status, 200);
 
-    // Immutable prediction tracking + settlement + SQLite trigger verification
+    // Past finished match must NOT be associated with a new forecast
+    const trPastRes = await fetch(`${base}/api/historical/predictions/track`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
+      body: JSON.stringify({ sportId: 'football', homeTeam: 'Bayern', awayTeam: 'Dortmund' }),
+    });
+    assert.equal(trPastRes.status, 201);
+    const trPastJson = await trPastRes.json();
+    assert.equal(trPastJson.tracked.match_id, null, 'Finished match must NEVER bind to a new forecast');
+
+    // Insert a future prematch fixture, track it, verify settlement waits until finished, then settle cleanly
+    const { db: testDb } = await import('../src/server/db.ts');
+    const futureKo = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const futureMatchId = 'future-bayern-dortmund-verify';
+    testDb
+      .prepare(
+        `INSERT INTO historical_matches(
+           id, sport_id, league_name, season, kickoff_at, match_date, home_team, away_team,
+           home_team_norm, away_team_norm, status, source_type
+         ) VALUES (?, 'football', 'Test Bundesliga', '2026', ?, ?, 'Bayern', 'Dortmund', 'bayern', 'dortmund', 'prematch', 'manual')`
+      )
+      .run(futureMatchId, futureKo, futureKo.slice(0, 10));
+
     const trRes = await fetch(`${base}/api/historical/predictions/track`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
@@ -280,9 +311,9 @@ async function main() {
     assert.equal(trRes.status, 201);
     const trJson = await trRes.json();
     const trackedId = trJson.tracked.id;
+    assert.equal(trJson.tracked.match_id, futureMatchId, 'Future prematch fixture must bind cleanly');
 
-    // Trigger must block mutating original probabilities
-    const { db: testDb } = await import('../src/server/db.ts');
+    // Trigger must block mutating original probabilities or match_id
     assert.throws(
       () => {
         testDb.prepare("UPDATE prediction_tracking SET probabilities_json = '{\"home\":99,\"draw\":0,\"away\":1}' WHERE id = ?").run(trackedId);
@@ -290,13 +321,50 @@ async function main() {
       /immutable/i,
       'SQLite trigger must reject mutating original prediction probabilities'
     );
+    assert.throws(
+      () => {
+        testDb.prepare("UPDATE prediction_tracking SET match_id = 'tampered' WHERE id = ?").run(trackedId);
+      },
+      /immutable/i,
+      'SQLite trigger must reject mutating match_id'
+    );
+
+    // Before match finishes, settle must settle 0 rows
+    const settleBefore = await (
+      await fetch(`${base}/api/historical/predictions/settle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
+      })
+    ).json();
+    assert.equal(settleBefore.settled, 0, 'Prematch fixture must not settle before finishing');
+
+    // Transition future fixture to finished -> settle must now settle 1 row
+    testDb
+      .prepare("UPDATE historical_matches SET status = 'finished', home_score = 2, away_score = 1 WHERE id = ?")
+      .run(futureMatchId);
 
     const settleRes = await fetch(`${base}/api/historical/predictions/settle`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
     });
     const settleJson = await settleRes.json();
-    assert.equal(settleJson.settled, 1, 'Expected finished tracked match to settle cleanly');
+    assert.equal(settleJson.settled, 1, 'Expected finished future tracked match to settle cleanly');
+
+    // Second settle must be idempotent (0), and trigger must block overwriting settled outcome
+    const settleAgain = await (
+      await fetch(`${base}/api/historical/predictions/settle`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}` },
+      })
+    ).json();
+    assert.equal(settleAgain.settled, 0, 'Already settled row must not re-settle');
+    assert.throws(
+      () => {
+        testDb.prepare("UPDATE prediction_tracking SET actual_outcome = 'away' WHERE id = ?").run(trackedId);
+      },
+      /immutable/i,
+      'SQLite trigger must reject overwriting settled outcome'
+    );
 
     // Verify confidenceAssessment & Asian Handicap & Correct Score on prediction endpoint
     const predV4 = await (
@@ -311,7 +379,7 @@ async function main() {
     assert.ok(Array.isArray(predV4.correctScoreTop) && predV4.correctScoreTop.length >= 3);
 
     console.log(
-      `   PASS: v4 verified (DQ=${dq.overallScore}/100, True CLV=${clv.crystalbetAvgClvPct}%, Markets=${mkts.markets.length}, Folds=${rolling.folds.length}, ActiveModels=[${rolling.prunedEnsemble.activeModels.join(',')}], Trigger=LOCKED, Settled=${settleJson.settled}).`
+      `   PASS: v${m1.currentVersion} verified (DQ=${dq.overallScore}/100, True CLV=${clv.crystalbetAvgClvPct}%, Markets=${mkts.markets.length}, Folds=${rolling.folds.length}, ActiveModels=[${rolling.prunedEnsemble.activeModels.join(',')}], Trigger=LOCKED, Settled=${settleJson.settled}).`
     );
   } finally {
     server.close();

@@ -509,6 +509,41 @@ const MIGRATIONS: MigrationSpec[] = [
       CREATE INDEX IF NOT EXISTS dq_reports_created_idx ON data_quality_reports(created_at DESC);
     `,
   },
+  {
+    version: 5,
+    name: 'hardened_prediction_tracking_trigger',
+    sql: `
+      DROP TRIGGER IF EXISTS prediction_tracking_immutable_update;
+      CREATE TRIGGER prediction_tracking_immutable_update
+      BEFORE UPDATE ON prediction_tracking
+      WHEN NEW.probabilities_json != OLD.probabilities_json
+        OR NEW.models_used_json != OLD.models_used_json
+        OR NEW.model_version_tag != OLD.model_version_tag
+        OR NEW.ensemble_weights_json != OLD.ensemble_weights_json
+        OR NEW.predicted_at != OLD.predicted_at
+        OR COALESCE(NEW.match_id, '') != COALESCE(OLD.match_id, '')
+        OR NEW.sport_id != OLD.sport_id
+        OR NEW.home_team != OLD.home_team
+        OR NEW.away_team != OLD.away_team
+        OR NEW.market_type != OLD.market_type
+        OR NEW.most_likely_outcome != OLD.most_likely_outcome
+        OR NEW.confidence_level != OLD.confidence_level
+        OR NEW.confidence_score != OLD.confidence_score
+        OR COALESCE(NEW.odds_snapshot_json, '') != COALESCE(OLD.odds_snapshot_json, '')
+        OR COALESCE(NEW.crystalbet_odds_json, '') != COALESCE(OLD.crystalbet_odds_json, '')
+        OR (OLD.settled_at IS NOT NULL AND (
+          COALESCE(NEW.actual_outcome, '') != COALESCE(OLD.actual_outcome, '')
+          OR COALESCE(NEW.actual_score, '') != COALESCE(OLD.actual_score, '')
+          OR COALESCE(NEW.settled_at, '') != COALESCE(OLD.settled_at, '')
+          OR COALESCE(NEW.brier_error, -999999) != COALESCE(OLD.brier_error, -999999)
+          OR COALESCE(NEW.log_loss_error, -999999) != COALESCE(OLD.log_loss_error, -999999)
+          OR COALESCE(NEW.clv_pct, -999999) != COALESCE(OLD.clv_pct, -999999)
+        ))
+      BEGIN
+        SELECT RAISE(ABORT, 'Tracked prediction record and settled outcomes are immutable.');
+      END;
+    `,
+  },
 ];
 
 const DEFAULT_SPORTS: Array<[string, string]> = [

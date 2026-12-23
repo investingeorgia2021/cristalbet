@@ -8,7 +8,16 @@ import {
   getSportProfile,
   type SupportedMarket,
 } from './sportModels.ts';
-import { registerCandidateModelVersion, type ModelVersionRecord } from './modelRegistry.ts';
+import {
+  getActiveModelVersion,
+  registerCandidateModelVersion,
+  type ModelVersionRecord,
+} from './modelRegistry.ts';
+
+export const MIN_TRAIN_SIZE = 30;
+export const MIN_VAL_SIZE = 12;
+export const MIN_HOLDOUT_SIZE = 12;
+export const MIN_TOTAL_RETRAIN_SIZE = 60;
 
 interface FinishedMatch {
   id: string;
@@ -485,6 +494,9 @@ export function fitPrunedEnsemble(
   valBrier: number;
   standaloneMetrics: Array<{ model: string; logLoss: number; brier: number; accuracy: number }>;
 } {
+  if (valSteps.length === 0 || eligibleModels.length === 0) {
+    throw new Error('fitPrunedEnsemble requires non-empty validation steps and eligible models.');
+  }
   const standaloneMetrics = eligibleModels
     .map((m) => {
       const ev = evalTripletSlice(valSteps, (s) => s.preds[m] ?? s.preds.elo, allowDraw);
@@ -822,11 +834,11 @@ export function evaluateSportMarkets(sportId = 'football', leagueName?: string):
   };
 }
 
-// Expanding Time-Series Cross-Validation (Rolling Backtesting)
+// Expanding Time-Series Cross-Validation (strictly disjoint train < val < test windows per fold)
 export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: string; folds?: number }) {
   const { profile, steps } = buildSportChronologicalSteps(params.sportId, params.leagueName);
   const folds = Math.max(2, Math.min(5, params.folds ?? 4));
-  if (steps.length < 28) {
+  if (steps.length < 36) {
     return {
       sportId: profile.sportId,
       sportLabel: profile.label,
@@ -835,21 +847,31 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
       summary: null,
       prunedEnsemble: null,
       warnings: [
-        `Need at least 28 finished verified ${profile.label} matches for expanding time-series cross-validation (currently ${steps.length}).`,
+        `Need at least 36 finished verified ${profile.label} matches for disjoint train/val/test rolling time-series cross-validation (currently ${steps.length}).`,
       ],
     };
   }
 
-  const initTrain = Math.max(12, Math.floor(steps.length * 0.35));
-  const rem = steps.length - initTrain;
-  const foldSize = Math.max(4, Math.floor(rem / folds));
+  const n = steps.length;
+  const minTrain = Math.max(10, Math.floor(n * 0.15));
+  const testTotal = Math.floor(n * 0.45);
+  const foldSize = Math.max(5, Math.floor(testTotal / folds));
+  const valWindow = Math.max(10, Math.floor(n * 0.18));
 
   const foldRows: Array<{
     fold: number;
     trainSize: number;
+    valSize: number;
     testSize: number;
+    sampleSize: number;
+    trainFrom: string;
+    trainTo: string;
+    valFrom: string;
+    valTo: string;
     periodFrom: string;
     periodTo: string;
+    testFrom: string;
+    testTo: string;
     ensembleLogLoss: number;
     ensembleBrier: number;
     ensembleAccuracy: number;
@@ -861,12 +883,32 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
   }> = [];
 
   for (let f = 0; f < folds; f++) {
-    const valEnd = initTrain + f * foldSize;
-    const testEnd = f === folds - 1 ? steps.length : Math.min(steps.length, valEnd + foldSize);
-    const valSlice = steps.slice(Math.max(0, valEnd - Math.max(12, Math.floor(foldSize * 1.5))), valEnd);
-    const testSlice = steps.slice(valEnd, testEnd);
-    if (testSlice.length === 0 || valSlice.length < 8) continue;
+    const valEnd = n - (folds - f) * foldSize;
+    const testEnd = f === folds - 1 ? n : Math.min(n, valEnd + foldSize);
+    const valStart = Math.max(minTrain, valEnd - valWindow);
 
+    const trainSlice = steps.slice(0, valStart);
+    const valSlice = steps.slice(valStart, valEnd);
+    const testSlice = steps.slice(valEnd, testEnd);
+
+    if (trainSlice.length === 0 || valSlice.length < 8 || testSlice.length === 0) continue;
+
+    // Enforce strict chronological ordering across train -> val -> test boundaries
+    const trainLastMs = Date.parse(trainSlice[trainSlice.length - 1].match.kickoff_at);
+    const valFirstMs = Date.parse(valSlice[0].match.kickoff_at);
+    const valLastMs = Date.parse(valSlice[valSlice.length - 1].match.kickoff_at);
+    const testFirstMs = Date.parse(testSlice[0].match.kickoff_at);
+    if (
+      Number.isFinite(trainLastMs) &&
+      Number.isFinite(valFirstMs) &&
+      Number.isFinite(valLastMs) &&
+      Number.isFinite(testFirstMs) &&
+      (trainLastMs > valFirstMs || valLastMs > testFirstMs)
+    ) {
+      continue;
+    }
+
+    // fitPrunedEnsemble sees ONLY valSlice (never testSlice!)
     const fit = fitPrunedEnsemble(valSlice, profile.eligibleModels, profile.allowDraw);
     const ensEv = evalTripletSlice(
       testSlice,
@@ -898,10 +940,18 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
 
     foldRows.push({
       fold: f + 1,
-      trainSize: valEnd,
+      trainSize: trainSlice.length,
+      valSize: valSlice.length,
       testSize: testSlice.length,
+      sampleSize: testSlice.length,
+      trainFrom: trainSlice[0].match.kickoff_at,
+      trainTo: trainSlice[trainSlice.length - 1].match.kickoff_at,
+      valFrom: valSlice[0].match.kickoff_at,
+      valTo: valSlice[valSlice.length - 1].match.kickoff_at,
       periodFrom: testSlice[0].match.match_date,
       periodTo: testSlice[testSlice.length - 1].match.match_date,
+      testFrom: testSlice[0].match.kickoff_at,
+      testTo: testSlice[testSlice.length - 1].match.kickoff_at,
       ensembleLogLoss: Number(ensEv.logLoss.toFixed(4)),
       ensembleBrier: Number(ensEv.brier.toFixed(4)),
       ensembleAccuracy: Number(ensEv.accuracy.toFixed(1)),
@@ -913,8 +963,8 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
     });
   }
 
-  // Final pruned ensemble fitted on pre-holdout window for transparency
-  const valStart = Math.floor(steps.length * 0.55);
+  // Final pruned ensemble fitted strictly on pre-holdout 60%-80% validation window (never sees final 20% holdout)
+  const valStart = Math.floor(steps.length * 0.6);
   const valEnd = Math.floor(steps.length * 0.8);
   const finalFit = fitPrunedEnsemble(steps.slice(valStart, valEnd), profile.eligibleModels, profile.allowDraw);
 
@@ -939,12 +989,12 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
       : null,
     prunedEnsemble: finalFit,
     warnings: [
-      'Expanding time-series CV strictly prevents future-data leakage: every fold optimizes & prunes models only on past observations before scoring unseen upcoming matches.',
+      'Expanding time-series CV strictly separates train < validation < test chronologically in every fold: fitPrunedEnsemble sees ONLY validation observations before scoring unseen future test matches.',
     ],
   };
 }
 
-// Controlled retraining: trains candidate on 60/20/20 chronological split and promotes ONLY if holdout Log Loss improves
+// Controlled retraining: trains on 60/20/20 chronological split with explicit minimums, compares ONLY on validation, reserves holdout strictly for reporting
 export function retrainAndPromoteModel(params: {
   sportId: string;
   leagueName?: string;
@@ -955,6 +1005,10 @@ export function retrainAndPromoteModel(params: {
     activeModels: string[];
     prunedModels: Array<{ model: string; reason: string }>;
     standaloneMetrics: Array<{ model: string; logLoss: number; brier: number; accuracy: number }>;
+    valLogLoss: number;
+    valBrier: number;
+    baselineValLogLoss: number;
+    activeValLogLossOnSameSet: number | null;
     holdoutLogLoss: number;
     holdoutBrier: number;
     holdoutEce: number | null;
@@ -964,9 +1018,9 @@ export function retrainAndPromoteModel(params: {
   const leagueFilter = params.leagueName && params.leagueName !== 'all' ? params.leagueName : 'all';
   const { profile, steps } = buildSportChronologicalSteps(params.sportId, leagueFilter === 'all' ? undefined : leagueFilter);
 
-  if (steps.length < 25) {
+  if (steps.length < MIN_TOTAL_RETRAIN_SIZE) {
     throw new Error(
-      `Need at least 25 finished verified ${profile.label} matches to run controlled retraining (found ${steps.length}).`
+      `Need at least ${MIN_TOTAL_RETRAIN_SIZE} finished verified ${profile.label} matches for controlled retraining with 60/20/20 split (train>=${MIN_TRAIN_SIZE}, val>=${MIN_VAL_SIZE}, holdout>=${MIN_HOLDOUT_SIZE}; found ${steps.length}).`
     );
   }
 
@@ -975,26 +1029,55 @@ export function retrainAndPromoteModel(params: {
   const valSlice = steps.slice(trainEnd, valEnd);
   const testSlice = steps.slice(valEnd);
 
-  const fit = fitPrunedEnsemble(valSlice, profile.eligibleModels, profile.allowDraw);
-  const testEv = evalTripletSlice(
-    testSlice,
-    (s) => {
-      let ph = 0,
-        pd = 0,
-        pa = 0;
-      for (const m of fit.activeModels) {
-        const pm = s.preds[m];
-        if (!pm) continue;
-        ph += (fit.weights[m] ?? 0) * pm.home;
-        pd += (fit.weights[m] ?? 0) * pm.draw;
-        pa += (fit.weights[m] ?? 0) * pm.away;
-      }
-      return norm3(ph, pd, pa, profile.allowDraw);
-    },
-    profile.allowDraw
-  );
+  if (trainEnd < MIN_TRAIN_SIZE || valSlice.length < MIN_VAL_SIZE || testSlice.length < MIN_HOLDOUT_SIZE) {
+    throw new Error(
+      `Split minimums not satisfied (train=${trainEnd}/${MIN_TRAIN_SIZE}, val=${valSlice.length}/${MIN_VAL_SIZE}, holdout=${testSlice.length}/${MIN_HOLDOUT_SIZE}).`
+    );
+  }
 
   const marketType = profile.allowDraw ? '1X2' : 'ML';
+  const fit = fitPrunedEnsemble(valSlice, profile.eligibleModels, profile.allowDraw);
+
+  const evalWeightsOnSlice = (slice: SportStep[], weights: Record<string, number>) => {
+    const activeKeys = Object.keys(weights).filter((k) => (weights[k] ?? 0) > 0);
+    return evalTripletSlice(
+      slice,
+      (s) => {
+        let ph = 0,
+          pd = 0,
+          pa = 0;
+        for (const m of activeKeys) {
+          const pm = s.preds[m];
+          if (!pm) continue;
+          ph += (weights[m] ?? 0) * pm.home;
+          pd += (weights[m] ?? 0) * pm.draw;
+          pa += (weights[m] ?? 0) * pm.away;
+        }
+        return norm3(ph, pd, pa, profile.allowDraw);
+      },
+      profile.allowDraw
+    );
+  };
+
+  // Candidate ECE on validation window
+  const candValEv = evalWeightsOnSlice(valSlice, fit.weights);
+
+  // Naive uniform baseline on exact same validation window (quality gate for initial model)
+  const uniformProb = profile.allowDraw
+    ? { home: 1 / 3, draw: 1 / 3, away: 1 / 3 }
+    : { home: 0.5, draw: 0, away: 0.5 };
+  const baselineValEv = evalTripletSlice(valSlice, () => uniformProb, profile.allowDraw);
+  const baselineValLogLoss = Number(baselineValEv.logLoss.toFixed(4));
+
+  // Evaluate currently active model (if any) on the EXACT SAME validation set (zero apples-to-oranges comparison)
+  const currentActive = getActiveModelVersion(profile.sportId, marketType, leagueFilter);
+  const activeValLogLossOnSameSet = currentActive
+    ? Number(evalWeightsOnSlice(valSlice, currentActive.weights).logLoss.toFixed(4))
+    : null;
+
+  // Evaluate holdout STRICTLY AFTER selection/promotion inputs are sealed — reporting only!
+  const testEv = evalWeightsOnSlice(testSlice, fit.weights);
+
   const { record, promoted } = registerCandidateModelVersion({
     sportId: profile.sportId,
     marketType,
@@ -1007,6 +1090,10 @@ export function retrainAndPromoteModel(params: {
       eloKFactor: profile.eloKFactor,
       scoringKind: profile.scoringKind,
       splitPolicy: 'chronological_60_20_20',
+      minTrainSize: MIN_TRAIN_SIZE,
+      minValSize: MIN_VAL_SIZE,
+      minHoldoutSize: MIN_HOLDOUT_SIZE,
+      promotionMetric: 'validation_log_loss_only',
     },
     trainSize: trainEnd,
     validationSize: valSlice.length,
@@ -1017,6 +1104,12 @@ export function retrainAndPromoteModel(params: {
     holdoutBrier: Number(testEv.brier.toFixed(4)),
     holdoutEce: testEv.ece,
     holdoutAccuracy: Number(testEv.accuracy.toFixed(2)),
+    activeValLogLossOnSameSet,
+    baselineValLogLoss,
+    valEce: candValEv.ece,
+    minTrainSize: MIN_TRAIN_SIZE,
+    minValSize: MIN_VAL_SIZE,
+    minHoldoutSize: MIN_HOLDOUT_SIZE,
   });
 
   return {
@@ -1026,6 +1119,10 @@ export function retrainAndPromoteModel(params: {
       activeModels: fit.activeModels,
       prunedModels: fit.prunedModels,
       standaloneMetrics: fit.standaloneMetrics,
+      valLogLoss: fit.valLogLoss,
+      valBrier: fit.valBrier,
+      baselineValLogLoss,
+      activeValLogLossOnSameSet,
       holdoutLogLoss: Number(testEv.logLoss.toFixed(4)),
       holdoutBrier: Number(testEv.brier.toFixed(4)),
       holdoutEce: testEv.ece,
@@ -1034,25 +1131,30 @@ export function retrainAndPromoteModel(params: {
   };
 }
 
-// Compute Crystalbet & benchmark CLV summary (true Opening vs Closing Fair Odds)
+// Compute Crystalbet & benchmark CLV summary (true Opening vs Closing Fair Odds from complete prematch rows only)
 export function computeCrystalbetClvSummary(sportId = 'all') {
   const clauses = [
     "ho.source_type != 'demo'",
     "hm.source_type != 'demo'",
-    "ho.market_type = '1X2'",
-    'ho.opening_home IS NOT NULL',
-    'ho.closing_home IS NOT NULL',
-    'ho.closing_away IS NOT NULL',
+    "ho.odds_phase = 'prematch'",
+    "ho.market_type IN ('1X2', 'ML')",
+    'ho.opening_at IS NOT NULL',
+    'ho.closing_at IS NOT NULL',
+    'ho.opening_home IS NOT NULL AND ho.opening_home > 1',
+    'ho.opening_away IS NOT NULL AND ho.opening_away > 1',
+    'ho.closing_home IS NOT NULL AND ho.closing_home > 1',
+    'ho.closing_away IS NOT NULL AND ho.closing_away > 1',
   ];
   const args: string[] = [];
   if (sportId !== 'all') {
     clauses.push('hm.sport_id = ?');
-    args.push(sportId);
+    args.push(sportId === 'ice-hockey' ? 'hockey' : sportId);
   }
   const rows = db
     .prepare(`
-      SELECT ho.is_crystalbet, b.name AS bookmaker_name, ho.opening_home, ho.opening_draw, ho.opening_away,
-             ho.closing_home, ho.closing_draw, ho.closing_away
+      SELECT ho.is_crystalbet, b.name AS bookmaker_name, ho.market_type,
+             ho.opening_home, ho.opening_draw, ho.opening_away, ho.opening_at,
+             ho.closing_home, ho.closing_draw, ho.closing_away, ho.closing_at
       FROM historical_odds ho
       JOIN bookmakers b ON b.id = ho.bookmaker_id
       JOIN historical_matches hm ON hm.id = ho.match_id
@@ -1061,31 +1163,65 @@ export function computeCrystalbetClvSummary(sportId = 'all') {
     .all(...args) as Array<{
     is_crystalbet: number;
     bookmaker_name: string;
+    market_type: string;
     opening_home: number;
     opening_draw: number | null;
-    opening_away: number | null;
+    opening_away: number;
+    opening_at: string;
     closing_home: number;
     closing_draw: number | null;
     closing_away: number;
+    closing_at: string;
   }>;
 
   const cbClvs: number[] = [];
   const bmClvs: number[] = [];
+  let excludedIncompleteCount = 0;
+
   for (const r of rows) {
-    const sum =
-      1 / r.closing_home +
-      (r.closing_draw && r.closing_draw > 1 ? 1 / r.closing_draw : 0) +
-      1 / r.closing_away;
-    const fairCloseH = (1 / r.closing_home) / sum;
+    const openMs = Date.parse(r.opening_at);
+    const closeMs = Date.parse(r.closing_at);
+    if (!Number.isFinite(openMs) || !Number.isFinite(closeMs) || closeMs < openMs) {
+      excludedIncompleteCount++;
+      continue;
+    }
+
+    let fairCloseH: number | null = null;
+    if (r.market_type === '1X2') {
+      if (
+        r.opening_draw === null ||
+        r.opening_draw <= 1 ||
+        r.closing_draw === null ||
+        r.closing_draw <= 1
+      ) {
+        excludedIncompleteCount++;
+        continue;
+      }
+      const sum = 1 / r.closing_home + 1 / r.closing_draw + 1 / r.closing_away;
+      fairCloseH = (1 / r.closing_home) / sum;
+    } else if (r.market_type === 'ML') {
+      const sum = 1 / r.closing_home + 1 / r.closing_away;
+      fairCloseH = (1 / r.closing_home) / sum;
+    }
+
+    if (fairCloseH === null) {
+      excludedIncompleteCount++;
+      continue;
+    }
+
     const { clvPct } = computeTrueClv({ openingOdds: r.opening_home, closingFairProb: fairCloseH });
     if (clvPct !== null) {
       if (r.is_crystalbet === 1) cbClvs.push(clvPct);
       else bmClvs.push(clvPct);
+    } else {
+      excludedIncompleteCount++;
     }
   }
+
   const avg = (a: number[]) => (a.length ? Number((a.reduce((x, y) => x + y, 0) / a.length).toFixed(2)) : null);
   return {
-    sampleCount: rows.length,
+    sampleCount: cbClvs.length + bmClvs.length,
+    excludedIncompleteCount,
     crystalbetCount: cbClvs.length,
     benchmarkCount: bmClvs.length,
     crystalbetAvgClvPct: avg(cbClvs),

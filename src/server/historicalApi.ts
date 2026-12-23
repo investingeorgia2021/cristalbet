@@ -7,6 +7,7 @@ import {
   hashPassword,
   isValidIsoDate,
   issueSessionToken,
+  normalizeName,
   requireAdmin,
   safeText,
   verifyPassword,
@@ -875,17 +876,77 @@ export function registerHistoricalApi(app: Express) {
       sendErr(res, 400, 'homeTeam and awayTeam are required.');
       return;
     }
-    const pred = predictHistoricalMatchup({ sportId, homeTeam, awayTeam, model: 'ensemble' });
-    const dq = runDataQualityAudit({ saveReport: false });
-    const matchRow = db
-      .prepare(
-        `SELECT id, league_name, kickoff_at FROM historical_matches
-         WHERE source_type != 'demo' AND sport_id = ? AND lower(home_team) = lower(?) AND lower(away_team) = lower(?)
-         ORDER BY kickoff_at DESC LIMIT 1`
-      )
-      .get(sportId === 'ice-hockey' ? 'hockey' : sportId, pred.homeTeam, pred.awayTeam) as
-      | { id: string; league_name: string; kickoff_at: string }
+    const canonicalSport = sportId.toLowerCase() === 'ice-hockey' ? 'hockey' : sportId.toLowerCase();
+    const homeNorm = normalizeName(homeTeam);
+    const awayNorm = normalizeName(awayTeam);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let matchRow:
+      | {
+          id: string;
+          sport_id: string;
+          league_name: string;
+          home_team_norm: string;
+          away_team_norm: string;
+          kickoff_at: string;
+          status: string;
+          source_type: string;
+        }
       | undefined;
+
+    const requestedMatchId = typeof b.matchId === 'string' ? safeText(b.matchId, 80) : '';
+    if (requestedMatchId) {
+      const explicitRow = db
+        .prepare(
+          `SELECT id, sport_id, league_name, home_team_norm, away_team_norm, kickoff_at, status, source_type
+           FROM historical_matches
+           WHERE id = ?`
+        )
+        .get(requestedMatchId) as typeof matchRow;
+
+      if (!explicitRow || explicitRow.source_type === 'demo') {
+        sendErr(res, 400, 'Requested matchId was not found or is demo data.');
+        return;
+      }
+      if (explicitRow.sport_id !== canonicalSport) {
+        sendErr(res, 400, 'Requested matchId does not match the specified sport.');
+        return;
+      }
+      if (explicitRow.home_team_norm !== homeNorm || explicitRow.away_team_norm !== awayNorm) {
+        sendErr(res, 400, 'Requested matchId teams do not match homeTeam/awayTeam.');
+        return;
+      }
+      const koMs = Date.parse(explicitRow.kickoff_at);
+      if (explicitRow.status !== 'prematch' || !Number.isFinite(koMs) || koMs <= nowMs) {
+        sendErr(res, 400, 'New forecasts may only be associated with upcoming prematch fixtures.');
+        return;
+      }
+      matchRow = explicitRow;
+    } else {
+      const candidates = db
+        .prepare(
+          `SELECT id, sport_id, league_name, home_team_norm, away_team_norm, kickoff_at, status, source_type
+           FROM historical_matches
+           WHERE source_type != 'demo'
+             AND sport_id = ?
+             AND home_team_norm = ?
+             AND away_team_norm = ?
+             AND status = 'prematch'
+             AND kickoff_at > ?
+           ORDER BY kickoff_at ASC
+           LIMIT 5`
+        )
+        .all(canonicalSport, homeNorm, awayNorm, nowIso) as Array<NonNullable<typeof matchRow>>;
+
+      matchRow = candidates.find((c) => {
+        const koMs = Date.parse(c.kickoff_at);
+        return Number.isFinite(koMs) && koMs > nowMs;
+      });
+    }
+
+    const pred = predictHistoricalMatchup({ sportId: canonicalSport, homeTeam, awayTeam, model: 'ensemble' });
+    const dq = runDataQualityAudit({ saveReport: false });
 
     const weightsObj: Record<string, number> = {};
     for (const mb of pred.modelBreakdown) {
@@ -893,12 +954,13 @@ export function registerHistoricalApi(app: Express) {
     }
 
     const row = recordTrackedPrediction({
-      matchId: matchRow?.id ?? (typeof b.matchId === 'string' ? safeText(b.matchId, 80) : null),
-      sportId,
+      matchId: matchRow?.id ?? null,
+      sportId: canonicalSport,
       leagueName: matchRow?.league_name ?? (safeText(b.leagueName, 120) || null),
       homeTeam: pred.homeTeam,
       awayTeam: pred.awayTeam,
       kickoffAt: matchRow?.kickoff_at ?? null,
+      predictedAt: nowIso,
       marketType: pred.probabilities.draw > 0 ? '1X2' : 'ML',
       probabilities: {
         home: pred.probabilities.home,
@@ -917,7 +979,7 @@ export function registerHistoricalApi(app: Express) {
       dataQualityScore: dq.overallScore,
       sourceType: 'live_inference',
     });
-    res.status(201).json({ ok: true, tracked: row });
+    res.status(201).json({ ok: true, tracked: row, associatedMatchId: matchRow?.id ?? null });
   });
 
   app.post('/api/historical/predictions/settle', requireAdmin, (_req, res) => {
