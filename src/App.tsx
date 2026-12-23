@@ -12,11 +12,12 @@ import {
 import type {
   Language,
   MarketType,
+  MatchRecord,
   MatchStatus,
   PageView,
   SportId,
 } from './types';
-import { BACKTEST_ROI_DATA, DEMO_MATCHES } from './data/demoData';
+import { DEMO_MATCHES } from './data/demoData';
 import { TRANSLATIONS } from './i18n/translations';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
@@ -94,18 +95,52 @@ export default function App() {
     }
   }, [notes]);
 
+  const [livePreview, setLivePreview] = useState<{
+    accuracyPct: number | null;
+    clvPct: number | null;
+    sampleSize: number;
+    equityCurve: Array<{ index: number; date: string; cumUnits: number }>;
+  }>({ accuracyPct: null, clvPct: null, sampleSize: 0, equityCurve: [] });
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const [evR, clvR] = await Promise.all([
+          fetch('/api/historical/backtest/evaluations'),
+          fetch('/api/historical/odds/clv'),
+        ]);
+        if (!active) return;
+        const evals = evR.ok ? ((await evR.json()) as Array<{ accuracy?: number | null; sample_size?: number; equityCurve?: Array<{ index: number; date: string; cumUnits: number }> }>) : [];
+        const clvData = clvR.ok ? ((await clvR.json()) as { crystalbetAvgClvPct?: number | null }) : null;
+        const latest = evals[0];
+        setLivePreview({
+          accuracyPct: latest && typeof latest.accuracy === 'number' ? Number((latest.accuracy * 100).toFixed(1)) : null,
+          clvPct: typeof clvData?.crystalbetAvgClvPct === 'number' ? clvData.crystalbetAvgClvPct : null,
+          sampleSize: latest?.sample_size ?? 0,
+          equityCurve: Array.isArray(latest?.equityCurve) ? latest.equityCurve : [],
+        });
+      } catch {
+        // leave honest empty defaults
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const featuredMatches = useMemo(
-    () => DEMO_MATCHES.filter((m) => m.featured).slice(0, 3),
+    () => DEMO_MATCHES.filter((m: MatchRecord) => Boolean(m.featured)).slice(0, 3),
     []
   );
 
   const liveCount = useMemo(
-    () => DEMO_MATCHES.filter((m) => m.status === 'live').length,
+    () => DEMO_MATCHES.filter((m: MatchRecord) => m.status === 'live').length,
     []
   );
 
   const selectedMatch = useMemo(
-    () => DEMO_MATCHES.find((m) => m.id === selectedMatchId) ?? DEMO_MATCHES[0],
+    () => DEMO_MATCHES.find((m: MatchRecord) => m.id === selectedMatchId) ?? DEMO_MATCHES[0],
     [selectedMatchId]
   );
 
@@ -229,7 +264,7 @@ export default function App() {
                 <div className="lg:col-span-5 space-y-4">
                   <div className="inline-flex items-center gap-2 text-xs font-medium text-sky-400">
                     <BarChart3 className="w-4 h-4" aria-hidden="true" />
-                    {t.demoLabel}
+                    {language === 'ka' ? 'მხოლოდ რეალური SQLite მეტრიკები' : 'Live SQLite Metrics Only'}
                   </div>
                   <h2 className="font-display font-bold text-2xl sm:text-3xl text-white tracking-tight">
                     {t.analyticsPreviewTitle}
@@ -239,11 +274,19 @@ export default function App() {
                   </p>
                   <div className="grid grid-cols-2 gap-4 pt-2">
                     <div>
-                      <div className="font-mono-num text-2xl font-bold text-white">62.4%</div>
-                      <div className="text-xs text-slate-400">{t.kpiAccuracy}</div>
+                      <div className="font-mono-num text-2xl font-bold text-white">
+                        {livePreview.accuracyPct !== null ? `${livePreview.accuracyPct}%` : 'N/A'}
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        {t.kpiAccuracy}{livePreview.sampleSize > 0 ? ` (n=${livePreview.sampleSize})` : ''}
+                      </div>
                     </div>
                     <div>
-                      <div className="font-mono-num text-2xl font-bold text-sky-300">+2.08%</div>
+                      <div className="font-mono-num text-2xl font-bold text-sky-300">
+                        {livePreview.clvPct !== null
+                          ? `${livePreview.clvPct > 0 ? '+' : ''}${livePreview.clvPct}%`
+                          : 'N/A'}
+                      </div>
                       <div className="text-xs text-slate-400">{t.kpiAvgClv}</div>
                     </div>
                   </div>
@@ -263,36 +306,44 @@ export default function App() {
                 </div>
 
                 <div className="lg:col-span-7 h-56 sm:h-64 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={BACKTEST_ROI_DATA} margin={{ top: 10, right: 12, left: -16, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="homeRoiGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.35} />
-                          <stop offset="95%" stopColor="#2563EB" stopOpacity={0.02} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid stroke="rgba(148,163,184,0.1)" strokeDasharray="3 3" />
-                      <XAxis dataKey="month" stroke="#94A3B8" fontSize={12} tickLine={false} axisLine={false} />
-                      <YAxis stroke="#94A3B8" fontSize={12} tickLine={false} axisLine={false} unit="u" />
-                      <Tooltip
-                        contentStyle={{
-                          backgroundColor: '#0A1122',
-                          borderColor: 'rgba(56,189,248,0.35)',
-                          borderRadius: '10px',
-                          color: '#F1F5F9',
-                          fontSize: '12px',
-                        }}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="cumUnits"
-                        name="Demo Cumulative Units"
-                        stroke="#38BDF8"
-                        strokeWidth={2.5}
-                        fill="url(#homeRoiGrad)"
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
+                  {livePreview.equityCurve.length > 0 ? (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={livePreview.equityCurve} margin={{ top: 10, right: 12, left: -16, bottom: 0 }}>
+                        <defs>
+                          <linearGradient id="homeRoiGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.35} />
+                            <stop offset="95%" stopColor="#2563EB" stopOpacity={0.02} />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid stroke="rgba(148,163,184,0.1)" strokeDasharray="3 3" />
+                        <XAxis dataKey="date" stroke="#94A3B8" fontSize={12} tickLine={false} axisLine={false} />
+                        <YAxis stroke="#94A3B8" fontSize={12} tickLine={false} axisLine={false} unit="u" />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: '#0A1122',
+                            borderColor: 'rgba(56,189,248,0.35)',
+                            borderRadius: '10px',
+                            color: '#F1F5F9',
+                            fontSize: '12px',
+                          }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="cumUnits"
+                          name="Verified Cumulative Units"
+                          stroke="#38BDF8"
+                          strokeWidth={2.5}
+                          fill="url(#homeRoiGrad)"
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="h-full rounded-xl border border-dashed border-slate-700/80 bg-[#050A14] flex items-center justify-center p-6 text-center text-xs text-slate-400">
+                      {language === 'ka'
+                        ? 'შენახული out-of-sample backtest ჯერ არ არსებობს. გაუშვით backtest Historical Engine-ში რეალური მრუდის სანახავად.'
+                        : 'No saved out-of-sample backtest yet. Run a verified backtest in Historical Engine to plot real cumulative units.'}
+                    </div>
+                  )}
                 </div>
               </div>
             </section>

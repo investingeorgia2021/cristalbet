@@ -20,7 +20,7 @@ import {
 } from 'recharts';
 import type { AIAnalysisResult, Language, MatchRecord } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
-import { ASSETS } from '../data/demoData';
+import { ASSETS } from '../assets/media';
 import { LeagueFlag, TeamCrest, impliedProbability } from './BrandMark';
 
 type DetailTab = 'overview' | 'form' | 'odds' | 'ai' | 'history';

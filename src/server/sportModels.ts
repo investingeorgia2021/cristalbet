@@ -349,6 +349,157 @@ export function computeTrueClv(params: {
   };
 }
 
+export interface MarketOddsLegSet {
+  home: number | null | undefined;
+  draw?: number | null | undefined;
+  away: number | null | undefined;
+  at: string | null | undefined;
+}
+
+export interface MarketTrueClvResult {
+  valid: boolean;
+  reason?: string;
+  outcome: 'home' | 'draw' | 'away';
+  openingOdds: number | null;
+  closingOdds: number | null;
+  openingFairProb: number | null;
+  closingFairProb: number | null;
+  openingMarginPct: number | null;
+  closingMarginPct: number | null;
+  clvPct: number | null;       // (openingOdds / fairClosingOdds - 1) * 100
+  fairClvPct: number | null;   // (closingFairProb / openingFairProb - 1) * 100
+  clvProbDiffPct: number | null; // (closingFairProb - openingFairProb) * 100
+}
+
+function isValidDecimalOdd(v: number | null | undefined): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 1.0 && v < 1000.0;
+}
+
+function devigLegSet(
+  marketType: '1X2' | 'ML',
+  odds: MarketOddsLegSet
+): { home: number; draw: number; away: number; marginPct: number } | null {
+  if (!isValidDecimalOdd(odds.home) || !isValidDecimalOdd(odds.away)) return null;
+  if (marketType === '1X2') {
+    if (!isValidDecimalOdd(odds.draw)) return null;
+    const ih = 1 / odds.home;
+    const id = 1 / odds.draw;
+    const ia = 1 / odds.away;
+    const sum = ih + id + ia;
+    if (!Number.isFinite(sum) || sum <= 0) return null;
+    return {
+      home: ih / sum,
+      draw: id / sum,
+      away: ia / sum,
+      marginPct: Number(((sum - 1) * 100).toFixed(2)),
+    };
+  }
+  const ih = 1 / odds.home;
+  const ia = 1 / odds.away;
+  const sum = ih + ia;
+  if (!Number.isFinite(sum) || sum <= 0) return null;
+  return {
+    home: ih / sum,
+    draw: 0,
+    away: ia / sum,
+    marginPct: Number(((sum - 1) * 100).toFixed(2)),
+  };
+}
+
+// Compute unbiased True CLV for Home, Draw, OR Away with strict completeness checks and margin removal on BOTH opening and closing odds
+export function computeMarketTrueClv(params: {
+  marketType: '1X2' | 'ML';
+  outcome: 'home' | 'draw' | 'away';
+  opening: MarketOddsLegSet;
+  closing: MarketOddsLegSet;
+}): MarketTrueClvResult {
+  const empty = (reason: string): MarketTrueClvResult => ({
+    valid: false,
+    reason,
+    outcome: params.outcome,
+    openingOdds: null,
+    closingOdds: null,
+    openingFairProb: null,
+    closingFairProb: null,
+    openingMarginPct: null,
+    closingMarginPct: null,
+    clvPct: null,
+    fairClvPct: null,
+    clvProbDiffPct: null,
+  });
+
+  if (params.marketType === 'ML' && params.outcome === 'draw') {
+    return empty('Draw outcome is invalid for 2-way ML market.');
+  }
+  if (!params.opening.at || !params.closing.at) {
+    return empty('Both opening_at and closing_at timestamps are required.');
+  }
+  const openMs = Date.parse(params.opening.at);
+  const closeMs = Date.parse(params.closing.at);
+  if (!Number.isFinite(openMs) || !Number.isFinite(closeMs)) {
+    return empty('Invalid opening_at or closing_at ISO timestamp.');
+  }
+  if (closeMs < openMs) {
+    return empty('closing_at cannot precede opening_at.');
+  }
+
+  const openFair = devigLegSet(params.marketType, params.opening);
+  if (!openFair) {
+    return empty(`Incomplete or invalid opening odds for ${params.marketType}.`);
+  }
+  const closeFair = devigLegSet(params.marketType, params.closing);
+  if (!closeFair) {
+    return empty(`Incomplete or invalid closing odds for ${params.marketType}.`);
+  }
+
+  const openOdd =
+    params.outcome === 'home'
+      ? (params.opening.home as number)
+      : params.outcome === 'draw'
+      ? (params.opening.draw as number)
+      : (params.opening.away as number);
+  const closeOdd =
+    params.outcome === 'home'
+      ? (params.closing.home as number)
+      : params.outcome === 'draw'
+      ? (params.closing.draw as number)
+      : (params.closing.away as number);
+  const pOpen =
+    params.outcome === 'home'
+      ? openFair.home
+      : params.outcome === 'draw'
+      ? openFair.draw
+      : openFair.away;
+  const pClose =
+    params.outcome === 'home'
+      ? closeFair.home
+      : params.outcome === 'draw'
+      ? closeFair.draw
+      : closeFair.away;
+
+  if (pOpen <= 0 || pOpen >= 1 || pClose <= 0 || pClose >= 1) {
+    return empty('De-vigged fair probability out of bounds.');
+  }
+
+  const priceClv = computeTrueClv({ openingOdds: openOdd, closingFairProb: pClose });
+  const fairClvPct = ((pClose / pOpen) - 1) * 100;
+  const clvProbDiffPct = (pClose - pOpen) * 100;
+
+  return {
+    valid: true,
+    outcome: params.outcome,
+    openingOdds: openOdd,
+    closingOdds: closeOdd,
+    openingFairProb: Number(pOpen.toFixed(6)),
+    closingFairProb: Number(pClose.toFixed(6)),
+    openingMarginPct: openFair.marginPct,
+    closingMarginPct: closeFair.marginPct,
+    clvPct: priceClv.clvPct,
+    fairClvPct: Number(fairClvPct.toFixed(2)),
+    clvProbDiffPct: Number(clvProbDiffPct.toFixed(2)),
+  };
+}
+
 // Multi-factor Confidence Engine returning explicit Low / Medium / High category + numeric score
 export interface ConfidenceAssessment {
   level: 'Low' | 'Medium' | 'High';

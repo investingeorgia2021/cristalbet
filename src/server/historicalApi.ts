@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import type { Express, Response } from 'express';
+import type { Express, NextFunction, Request, Response } from 'express';
 import {
   db,
   dbPath,
@@ -57,13 +57,68 @@ function sendErr(res: Response, status: number, message: string) {
   res.status(status).json({ error: message });
 }
 
+const SPORT_SLUG_RE = /^[a-z0-9-]{2,40}$/;
+
+function createRateLimiter(bucketName: string, maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  const MAX_KEYS = 5000;
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${bucketName}:${ip}`;
+    const prev = hits.get(key) ?? [];
+    const fresh = prev.filter((ts) => now - ts < windowMs);
+    if (fresh.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - fresh[0])) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      sendErr(res, 429, 'Too many requests. Please slow down and try again.');
+      return;
+    }
+    fresh.push(now);
+    hits.set(key, fresh);
+    if (hits.size > MAX_KEYS) {
+      const oldestKey = hits.keys().next().value;
+      if (oldestKey) hits.delete(oldestKey);
+    }
+    next();
+  };
+}
+
+function limitPayloadBytes(maxBytes: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const rawLen = Number(req.header('content-length') || 0);
+    if (rawLen > maxBytes) {
+      sendErr(res, 413, `Request payload too large (max ${maxBytes} bytes).`);
+      return;
+    }
+    if (req.body && typeof req.body === 'object') {
+      try {
+        if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > maxBytes) {
+          sendErr(res, 413, `Request payload too large (max ${maxBytes} bytes).`);
+          return;
+        }
+      } catch {
+        sendErr(res, 400, 'Invalid JSON body.');
+        return;
+      }
+    }
+    next();
+  };
+}
+
+const authRateLimit = createRateLimiter('admin-auth', 12, 60_000);
+const compareRateLimit = createRateLimiter('models-compare', 30, 60_000);
+const predictRateLimit = createRateLimiter('models-predict', 60, 60_000);
+const backtestRateLimit = createRateLimiter('backtest-run', 20, 60_000);
+const smallJsonGuard = limitPayloadBytes(16_384);
+
 export function registerHistoricalApi(app: Express) {
   // ---------------- Admin Auth Status & First-Run Claim ----------------
   app.get('/api/admin/status', (_req, res) => {
     res.json(getAdminAuthStatus());
   });
 
-  app.post('/api/admin/claim', (req, res) => {
+  app.post('/api/admin/claim', authRateLimit, smallJsonGuard, (req, res) => {
     const status = getAdminAuthStatus();
     if (status.mode === 'env_token') {
       sendErr(res, 409, 'SPORTS_ADMIN_TOKEN is already configured on the server.');
@@ -88,7 +143,7 @@ export function registerHistoricalApi(app: Express) {
     }
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  app.post('/api/admin/login', authRateLimit, smallJsonGuard, (req, res) => {
     const status = getAdminAuthStatus();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!password) {
@@ -643,10 +698,22 @@ export function registerHistoricalApi(app: Express) {
     res.json(getSavedEnsembleWeights(sportId, league));
   });
 
-  app.post('/api/historical/models/compare', (req, res) => {
+  app.post('/api/historical/models/compare', compareRateLimit, smallJsonGuard, (req, res) => {
     const b = req.body ?? {};
-    const sportId = safeText(b.sportId, 40) || 'football';
+    if (typeof b !== 'object' || Array.isArray(b)) {
+      sendErr(res, 400, 'Request body must be a JSON object.');
+      return;
+    }
+    const sportId = (safeText(b.sportId, 40) || 'football').toLowerCase();
+    if (!SPORT_SLUG_RE.test(sportId)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
     const leagueName = safeText(b.leagueName, 120) || undefined;
+    if (b.bookmakerScope !== undefined && !['all', 'crystalbet', 'benchmark'].includes(b.bookmakerScope)) {
+      sendErr(res, 400, 'Invalid bookmakerScope. Expected all, crystalbet, or benchmark.');
+      return;
+    }
     const bookmakerScope: 'all' | 'crystalbet' | 'benchmark' =
       b.bookmakerScope === 'crystalbet' || b.bookmakerScope === 'benchmark'
         ? b.bookmakerScope
@@ -660,11 +727,23 @@ export function registerHistoricalApi(app: Express) {
     );
   });
 
-  app.post('/api/historical/models/predict', (req, res) => {
+  app.post('/api/historical/models/predict', predictRateLimit, smallJsonGuard, (req, res) => {
     const b = req.body ?? {};
-    const sportId = safeText(b.sportId, 40) || 'football';
+    if (typeof b !== 'object' || Array.isArray(b)) {
+      sendErr(res, 400, 'Request body must be a JSON object.');
+      return;
+    }
+    const sportId = (safeText(b.sportId, 40) || 'football').toLowerCase();
+    if (!SPORT_SLUG_RE.test(sportId)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
     const homeTeam = safeText(b.homeTeam, 120);
     const awayTeam = safeText(b.awayTeam, 120);
+    if (b.model !== undefined && !VALID_MODELS.includes(b.model)) {
+      sendErr(res, 400, `Invalid model. Expected one of: ${VALID_MODELS.join(', ')}`);
+      return;
+    }
     const model: ModelName = VALID_MODELS.includes(b.model) ? b.model : 'ensemble';
     if (!homeTeam || !awayTeam) {
       sendErr(res, 400, 'homeTeam and awayTeam are required.');
@@ -673,7 +752,7 @@ export function registerHistoricalApi(app: Express) {
     res.json(predictHistoricalMatchup({ sportId, homeTeam, awayTeam, model }));
   });
 
-  app.post('/api/historical/backtest/run', (req, res, next) => {
+  app.post('/api/historical/backtest/run', backtestRateLimit, smallJsonGuard, (req, res, next) => {
     const saveEvaluation = Boolean(req.body?.saveEvaluation);
     if (saveEvaluation) {
       requireAdmin(req, res, next);
@@ -861,9 +940,9 @@ export function registerHistoricalApi(app: Express) {
     }
   });
 
-  // ---------------- Immutable Prediction Tracking & Settlement ----------------
-  app.get('/api/historical/predictions/tracked', (req, res) => {
-    const limit = Number(req.query.limit) || 60;
+  // ---------------- Immutable Prediction Tracking & Settlement (Admin Protected) ----------------
+  app.get('/api/historical/predictions/tracked', requireAdmin, (req, res) => {
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 60));
     res.json(listTrackedPredictions(limit));
   });
 

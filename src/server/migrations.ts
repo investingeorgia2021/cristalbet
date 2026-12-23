@@ -544,6 +544,67 @@ const MIGRATIONS: MigrationSpec[] = [
       END;
     `,
   },
+  {
+    version: 6,
+    name: 'full_prediction_tracking_immutability_trigger',
+    sql: `
+      DROP TRIGGER IF EXISTS prediction_tracking_immutable_update;
+      CREATE TRIGGER prediction_tracking_immutable_update
+      BEFORE UPDATE ON prediction_tracking
+      WHEN (
+        NEW.id IS NOT OLD.id
+        OR NEW.match_id IS NOT OLD.match_id
+        OR NEW.sport_id IS NOT OLD.sport_id
+        OR NEW.league_name IS NOT OLD.league_name
+        OR NEW.home_team IS NOT OLD.home_team
+        OR NEW.away_team IS NOT OLD.away_team
+        OR NEW.kickoff_at IS NOT OLD.kickoff_at
+        OR NEW.market_type IS NOT OLD.market_type
+        OR NEW.predicted_at IS NOT OLD.predicted_at
+        OR NEW.probabilities_json IS NOT OLD.probabilities_json
+        OR NEW.most_likely_outcome IS NOT OLD.most_likely_outcome
+        OR NEW.models_used_json IS NOT OLD.models_used_json
+        OR NEW.model_version_tag IS NOT OLD.model_version_tag
+        OR NEW.ensemble_weights_json IS NOT OLD.ensemble_weights_json
+        OR NEW.odds_snapshot_json IS NOT OLD.odds_snapshot_json
+        OR NEW.crystalbet_odds_json IS NOT OLD.crystalbet_odds_json
+        OR NEW.confidence_level IS NOT OLD.confidence_level
+        OR NEW.confidence_score IS NOT OLD.confidence_score
+        OR NEW.confidence_factors_json IS NOT OLD.confidence_factors_json
+        OR NEW.data_quality_score IS NOT OLD.data_quality_score
+        OR NEW.source_type IS NOT OLD.source_type
+      )
+      OR (
+        OLD.settled_at IS NOT NULL AND (
+          NEW.actual_outcome IS NOT OLD.actual_outcome
+          OR NEW.actual_score IS NOT OLD.actual_score
+          OR NEW.settled_at IS NOT OLD.settled_at
+          OR NEW.brier_error IS NOT OLD.brier_error
+          OR NEW.log_loss_error IS NOT OLD.log_loss_error
+          OR NEW.clv_pct IS NOT OLD.clv_pct
+        )
+      )
+      OR (
+        OLD.settled_at IS NULL AND (
+          NEW.actual_outcome IS NOT NULL
+          OR NEW.actual_score IS NOT NULL
+          OR NEW.brier_error IS NOT NULL
+          OR NEW.log_loss_error IS NOT NULL
+          OR NEW.clv_pct IS NOT NULL
+          OR NEW.settled_at IS NOT NULL
+        ) AND NOT (
+          NEW.settled_at IS NOT NULL
+          AND NEW.actual_outcome IN ('home', 'draw', 'away')
+          AND NEW.actual_score IS NOT NULL
+          AND NEW.brier_error IS NOT NULL
+          AND NEW.log_loss_error IS NOT NULL
+        )
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Tracked prediction record and settled outcomes are immutable.');
+      END;
+    `,
+  },
 ];
 
 const DEFAULT_SPORTS: Array<[string, string]> = [

@@ -12,7 +12,7 @@ import {
 import { AlertCircle, Info, ShieldCheck } from 'lucide-react';
 import type { Language } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
-import { ASSETS } from '../data/demoData';
+import { ASSETS } from '../assets/media';
 
 interface AnalyticsDashboardProps {
   language: Language;
@@ -78,23 +78,17 @@ export function AnalyticsDashboard({ language }: AnalyticsDashboardProps) {
     positiveClvSharePct: number | null;
   } | null>(null);
   const [deepOdds, setDeepOdds] = useState<LiveDeepOdds | null>(null);
-  const [trackedSummary, setTrackedSummary] = useState<{
-    totalTracked: number;
-    settledCount: number;
-    accuracyPct: number | null;
-  } | null>(null);
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const [ovR, dqR, evR, clvR, deepR, trR] = await Promise.all([
+        const [ovR, dqR, evR, clvR, deepR] = await Promise.all([
           fetch('/api/historical/overview'),
           fetch('/api/historical/data-quality'),
           fetch('/api/historical/backtest/evaluations'),
           fetch('/api/historical/odds/clv'),
           fetch('/api/historical/odds/deep-analysis'),
-          fetch('/api/historical/predictions/tracked'),
         ]);
         if (!active) return;
         if (ovR.ok) setOverview(await ovR.json());
@@ -102,10 +96,6 @@ export function AnalyticsDashboard({ language }: AnalyticsDashboardProps) {
         if (evR.ok) setEvals(await evR.json());
         if (clvR.ok) setClv(await clvR.json());
         if (deepR.ok) setDeepOdds(await deepR.json());
-        if (trR.ok) {
-          const td = await trR.json();
-          setTrackedSummary(td.summary ?? null);
-        }
       } finally {
         if (active) setLoading(false);
       }
@@ -152,7 +142,7 @@ export function AnalyticsDashboard({ language }: AnalyticsDashboardProps) {
       label: 'Data Quality Score',
       value: dqScore ? `${dqScore.overallScore}/100` : '…',
       sub: dqScore
-        ? `${dqScore.qualityTier} · Tracked: ${trackedSummary?.totalTracked ?? 0} (${trackedSummary?.settledCount ?? 0} settled)`
+        ? `${dqScore.qualityTier} · Unlock admin in Governance for private ledger`
         : 'Auditing SQLite…',
     },
   ];

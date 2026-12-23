@@ -4,7 +4,7 @@ import {
   assessConfidence,
   buildBivariateScoreMatrix,
   computeExpectedCalibrationError,
-  computeTrueClv,
+  computeMarketTrueClv,
   extractMarketsFromMatrix,
   getSportProfile,
   type ConfidenceAssessment,
@@ -1748,7 +1748,10 @@ function wilsonConfidenceInterval(hits: number, n: number): [number, number] {
   return [Math.max(0, center - margin), Math.min(1, center + margin)];
 }
 
-function loadOddsByMatchMap(bookmakerScope: 'all' | 'crystalbet' | 'benchmark') {
+function loadOddsByMatchMap(
+  bookmakerScope: 'all' | 'crystalbet' | 'benchmark',
+  marketType: '1X2' | 'ML' = '1X2'
+) {
   const oddsScopeClause =
     bookmakerScope === 'crystalbet'
       ? 'AND ho.is_crystalbet = 1'
@@ -1757,7 +1760,7 @@ function loadOddsByMatchMap(bookmakerScope: 'all' | 'crystalbet' | 'benchmark') 
       : '';
   const rows = db
     .prepare(`
-      SELECT ho.match_id, b.name AS bookmaker_name, ho.is_crystalbet,
+      SELECT ho.match_id, b.name AS bookmaker_name, ho.is_crystalbet, ho.market_type,
              COALESCE(ho.closing_home, ho.current_home, ho.opening_home) AS h_odds,
              COALESCE(ho.closing_draw, ho.current_draw, ho.opening_draw) AS d_odds,
              COALESCE(ho.closing_away, ho.current_away, ho.opening_away) AS a_odds,
@@ -1765,13 +1768,14 @@ function loadOddsByMatchMap(bookmakerScope: 'all' | 'crystalbet' | 'benchmark') 
              ho.closing_home, ho.closing_draw, ho.closing_away, ho.closing_at
       FROM historical_odds ho
       JOIN bookmakers b ON b.id = ho.bookmaker_id
-      WHERE ho.source_type != 'demo' AND ho.odds_phase = 'prematch' AND ho.market_type = '1X2' ${oddsScopeClause}
+      WHERE ho.source_type != 'demo' AND ho.odds_phase = 'prematch' AND ho.market_type = ? ${oddsScopeClause}
       ORDER BY ho.is_crystalbet DESC, ho.updated_at DESC
     `)
-    .all() as Array<{
+    .all(marketType) as Array<{
     match_id: string;
     bookmaker_name: string;
     is_crystalbet: number;
+    market_type: '1X2' | 'ML';
     h_odds: number | null;
     d_odds: number | null;
     a_odds: number | null;
@@ -1854,7 +1858,7 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
 
   // Run strictly online chronological predictions across all 5 mathematical models
   const allSteps = generateChronologicalPredictions(matches, sport);
-  const oddsByMatch = loadOddsByMatchMap(params.bookmakerScope);
+  const oddsByMatch = loadOddsByMatchMap(params.bookmakerScope, allowDraw ? '1X2' : 'ML');
 
   // Split indices
   const trainEnd =
@@ -1866,19 +1870,18 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
       ? Math.floor(allSteps.length * 0.8)
       : Math.max(trainEnd + 10, Math.floor(allSteps.length * 0.55));
 
-  // Optimize ensemble weights strictly on pre-test window (zero holdout leakage!)
-  const valSlice =
-    params.splitPolicy === 'chronological_split'
-      ? allSteps.slice(trainEnd, valEnd)
-      : allSteps.slice(trainEnd, valEnd);
+  // Strict 3-way split: fit ensemble weights ONLY inside Train slice (never on Validation or Holdout!)
+  const trainFitStart = trainEnd >= 24 ? Math.floor(trainEnd * 0.25) : 0;
+  const trainFitSlice = allSteps.slice(trainFitStart, trainEnd);
+  const valSlice = allSteps.slice(trainEnd, valEnd);
 
-  const shouldOptimize = params.optimizeWeights !== false && valSlice.length >= 12;
+  const shouldOptimize = params.optimizeWeights !== false && trainFitSlice.length >= 12;
   let weightsRecord: LearnedWeightsRecord | null = null;
   let activeWeights = defaultEqualWeights();
 
   if (shouldOptimize) {
     const opt = optimizeSimplexWeights(
-      valSlice.map((s) => ({ preds: s.preds, actual: s.actual })),
+      trainFitSlice.map((s) => ({ preds: s.preds, actual: s.actual })),
       allowDraw
     );
     activeWeights = opt.weights;
@@ -1886,7 +1889,7 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
       sportId: sport,
       leagueFilter: params.leagueName || 'all',
       weights: opt.weights,
-      method: 'val_logloss_simplex',
+      method: 'train_logloss_simplex',
       trainSize: trainEnd,
       validationSize: valSlice.length,
       valLogLoss: opt.valLogLoss,
@@ -1916,7 +1919,7 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
         sport,
         params.leagueName || 'all',
         JSON.stringify(opt.weights),
-        'val_logloss_simplex',
+        'train_logloss_simplex',
         trainEnd,
         valSlice.length,
         opt.valLogLoss,
@@ -2101,40 +2104,24 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
             : chosen.sel === 'away' && mCalc.fairAway !== null
             ? mCalc.fairAway
             : 1 / chosen.odds;
-        // Compute true CLV ONLY from complete real opening & closing snapshots with valid timestamps (never mixing current_*)
-        const clvOpenMs = oddsRow.opening_at ? Date.parse(oddsRow.opening_at) : NaN;
-        const clvCloseMs = oddsRow.closing_at ? Date.parse(oddsRow.closing_at) : NaN;
-        const hasValidClosingPair =
-          chosen.sel === 'home' &&
-          Number.isFinite(clvOpenMs) &&
-          Number.isFinite(clvCloseMs) &&
-          clvCloseMs >= clvOpenMs &&
-          oddsRow.opening_home !== null &&
-          oddsRow.opening_home > 1 &&
-          oddsRow.opening_away !== null &&
-          oddsRow.opening_away > 1 &&
-          oddsRow.closing_home !== null &&
-          oddsRow.closing_home > 1 &&
-          oddsRow.closing_away !== null &&
-          oddsRow.closing_away > 1 &&
-          (!allowDraw ||
-            (oddsRow.opening_draw !== null &&
-              oddsRow.opening_draw > 1 &&
-              oddsRow.closing_draw !== null &&
-              oddsRow.closing_draw > 1));
-        if (hasValidClosingPair) {
-          const closeSum =
-            1 / oddsRow.closing_home! +
-            (allowDraw ? 1 / oddsRow.closing_draw! : 0) +
-            1 / oddsRow.closing_away!;
-          const fairCloseH = (1 / oddsRow.closing_home!) / closeSum;
-          clvDelta = computeTrueClv({
-            openingOdds: oddsRow.opening_home,
-            closingFairProb: fairCloseH,
-          }).clvPct;
-        } else {
-          clvDelta = null;
-        }
+        // Compute unbiased True CLV for Home, Draw, OR Away from complete real opening & closing snapshots on the exact same row (zero current_* fallback)
+        const clvRes = computeMarketTrueClv({
+          marketType: allowDraw ? '1X2' : 'ML',
+          outcome: chosen.sel,
+          opening: {
+            home: oddsRow.opening_home,
+            draw: oddsRow.opening_draw,
+            away: oddsRow.opening_away,
+            at: oddsRow.opening_at,
+          },
+          closing: {
+            home: oddsRow.closing_home,
+            draw: oddsRow.closing_draw,
+            away: oddsRow.closing_away,
+            at: oddsRow.closing_at,
+          },
+        });
+        clvDelta = clvRes.valid ? clvRes.clvPct : null;
         if (clvDelta !== null) clvDeltas.push(clvDelta);
         stake = 1;
         profit = chosen.sel === s.actual ? chosen.odds - 1 : -1;
@@ -2415,18 +2402,21 @@ export function compareModelsOnHoldout(params: {
   const allSteps = generateChronologicalPredictions(matches, sport);
   const trainEnd = Math.floor(allSteps.length * 0.6);
   const valEnd = Math.floor(allSteps.length * 0.8);
+  const trainFitStart = trainEnd >= 24 ? Math.floor(trainEnd * 0.25) : 0;
+  const trainFitSlice = allSteps.slice(trainFitStart, trainEnd);
   const valSlice = allSteps.slice(trainEnd, valEnd);
   const testSlice = allSteps.slice(valEnd);
 
+  // Fit ensemble weights strictly inside Train (never Validation or Holdout)
   const opt = optimizeSimplexWeights(
-    valSlice.map((s) => ({ preds: s.preds, actual: s.actual })),
+    trainFitSlice.map((s) => ({ preds: s.preds, actual: s.actual })),
     allowDraw
   );
   const learnedWeights: LearnedWeightsRecord = {
     sportId: sport,
     leagueFilter: params.leagueName || 'all',
     weights: opt.weights,
-    method: 'val_logloss_simplex',
+    method: 'train_logloss_simplex',
     trainSize: trainEnd,
     validationSize: valSlice.length,
     valLogLoss: opt.valLogLoss,
@@ -2437,7 +2427,7 @@ export function compareModelsOnHoldout(params: {
   };
 
   const equalW = defaultEqualWeights();
-  const oddsByMatch = loadOddsByMatchMap(params.bookmakerScope ?? 'all');
+  const oddsByMatch = loadOddsByMatchMap(params.bookmakerScope ?? 'all', allowDraw ? '1X2' : 'ML');
 
   const evaluatePredictor = (
     key: string,

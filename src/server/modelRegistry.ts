@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { db, normalizeName } from './db.ts';
-import { computeTrueClv } from './sportModels.ts';
+import { computeMarketTrueClv } from './sportModels.ts';
 
 export interface ModelVersionRecord {
   id: string;
@@ -382,7 +382,7 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
   const unsettled = db
     .prepare(`
       SELECT pt.id, pt.match_id, pt.sport_id AS pt_sport_id, pt.home_team AS pt_home, pt.away_team AS pt_away,
-             pt.market_type, pt.predicted_at, pt.probabilities_json, pt.crystalbet_odds_json, pt.odds_snapshot_json,
+             pt.market_type, pt.most_likely_outcome, pt.predicted_at, pt.probabilities_json, pt.crystalbet_odds_json, pt.odds_snapshot_json,
              hm.sport_id AS hm_sport_id, hm.home_team_norm, hm.away_team_norm, hm.kickoff_at AS hm_kickoff_at,
              hm.home_score, hm.away_score, hm.status, hm.source_type AS hm_source_type
       FROM prediction_tracking pt
@@ -400,6 +400,7 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
     pt_home: string;
     pt_away: string;
     market_type: string;
+    most_likely_outcome: 'home' | 'draw' | 'away';
     predicted_at: string;
     probabilities_json: string;
     crystalbet_odds_json: string | null;
@@ -457,21 +458,27 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
       const pAct = Math.max(1e-6, Math.min(1 - 1e-6, actual === 'home' ? pH : actual === 'draw' ? pD : pA));
       const logLoss = Number((-Math.log(pAct)).toFixed(4));
 
-      // Compute true CLV ONLY when real Crystalbet closing odds (with closing_at and complete market legs) exist — never fall back to current_*!
+      // Compute true CLV for Home/Draw/Away ONLY when real Crystalbet opening+closing odds (with timestamps & complete legs) exist — never fall back to current_*!
       let clvPct: number | null = null;
       const cbSnap = row.crystalbet_odds_json
-        ? (JSON.parse(row.crystalbet_odds_json) as { homeOdds?: number | null })
+        ? (JSON.parse(row.crystalbet_odds_json) as {
+            homeOdds?: number | null;
+            drawOdds?: number | null;
+            awayOdds?: number | null;
+          })
         : null;
-      if (cbSnap?.homeOdds && cbSnap.homeOdds > 1) {
+      if (cbSnap && (row.market_type === '1X2' || row.market_type === 'ML')) {
         const closing = db
           .prepare(`
-            SELECT market_type, closing_home, closing_draw, closing_away, opening_at, closing_at
+            SELECT market_type, opening_home, opening_draw, opening_away, opening_at,
+                   closing_home, closing_draw, closing_away, closing_at
             FROM historical_odds
             WHERE match_id = ?
               AND market_type = ?
               AND odds_phase = 'prematch'
               AND source_type != 'demo'
               AND is_crystalbet = 1
+              AND opening_at IS NOT NULL
               AND closing_at IS NOT NULL
               AND closing_home IS NOT NULL AND closing_home > 1
               AND closing_away IS NOT NULL AND closing_away > 1
@@ -479,32 +486,37 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
           `)
           .get(row.match_id, row.market_type) as
           | {
-              market_type: string;
+              market_type: '1X2' | 'ML';
+              opening_home: number | null;
+              opening_draw: number | null;
+              opening_away: number | null;
+              opening_at: string;
               closing_home: number;
               closing_draw: number | null;
               closing_away: number;
-              opening_at: string | null;
               closing_at: string;
             }
           | undefined;
 
         if (closing) {
-          const openMs = closing.opening_at ? Date.parse(closing.opening_at) : null;
-          const closeMs = Date.parse(closing.closing_at);
-          const timeValid = Number.isFinite(closeMs) && (openMs === null || (Number.isFinite(openMs) && closeMs >= openMs));
-          if (timeValid) {
-            if (closing.market_type === '1X2') {
-              if (closing.closing_draw !== null && closing.closing_draw > 1) {
-                const sum = 1 / closing.closing_home + 1 / closing.closing_draw + 1 / closing.closing_away;
-                const fairCloseH = (1 / closing.closing_home) / sum;
-                clvPct = computeTrueClv({ openingOdds: cbSnap.homeOdds, closingFairProb: fairCloseH }).clvPct;
-              }
-            } else {
-              const sum = 1 / closing.closing_home + 1 / closing.closing_away;
-              const fairCloseH = (1 / closing.closing_home) / sum;
-              clvPct = computeTrueClv({ openingOdds: cbSnap.homeOdds, closingFairProb: fairCloseH }).clvPct;
-            }
-          }
+          const outcome = row.most_likely_outcome;
+          const resClv = computeMarketTrueClv({
+            marketType: closing.market_type,
+            outcome,
+            opening: {
+              home: cbSnap.homeOdds ?? closing.opening_home,
+              draw: cbSnap.drawOdds ?? closing.opening_draw,
+              away: cbSnap.awayOdds ?? closing.opening_away,
+              at: closing.opening_at,
+            },
+            closing: {
+              home: closing.closing_home,
+              draw: closing.closing_draw,
+              away: closing.closing_away,
+              at: closing.closing_at,
+            },
+          });
+          if (resClv.valid) clvPct = resClv.clvPct;
         }
       }
 

@@ -7,8 +7,8 @@ coverage/
 .env*
 !.env.example
 
-# Local SQLite database and WAL files
-data/
+# Local SQLite database and WAL files (root directory only, do not ignore src/data/)
+/data/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

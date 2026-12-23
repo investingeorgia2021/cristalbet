@@ -1,7 +1,7 @@
 import { ArrowRight, BarChart3, ChevronRight } from 'lucide-react';
 import type { Language, MatchRecord } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
-import { ASSETS } from '../data/demoData';
+import { ASSETS } from '../assets/media';
 import { LeagueFlag, TeamCrest } from './BrandMark';
 
 interface HeroSectionProps {

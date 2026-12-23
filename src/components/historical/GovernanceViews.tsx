@@ -783,13 +783,23 @@ export function PredictionTrackingSection({
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    const res = await fetch('/api/historical/predictions/tracked?limit=60');
+    if (!adminToken) {
+      setSummary(null);
+      setRows([]);
+      return;
+    }
+    const res = await fetch('/api/historical/predictions/tracked?limit=60', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     if (res.ok) {
       const d = await res.json();
       setSummary(d.summary);
       setRows(d.rows ?? []);
+    } else if (res.status === 401 || res.status === 403) {
+      setSummary(null);
+      setRows([]);
     }
-  }, []);
+  }, [adminToken]);
 
   useEffect(() => {
     void load();
