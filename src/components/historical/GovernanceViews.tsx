@@ -1001,3 +1001,308 @@ export function PredictionTrackingSection({
     </div>
   );
 }
+
+interface MonitoringSnapshot {
+  generatedAt: string;
+  rateLimiter: {
+    mode: 'redis' | 'memory_degraded';
+    distributed: boolean;
+    provider: string;
+    degradedReason: string | null;
+  };
+  dataSources: Array<{
+    sourceId: string;
+    name: string;
+    healthStatus: string;
+    lastSuccessAt: string | null;
+    totalMatches: number;
+    completenessPct: number | null;
+    duplicateRatePct: number | null;
+    errorCount: number;
+    quarantinedCount: number;
+    qualityScore: number | null;
+  }>;
+  quarantinedRecords: number;
+  lastDataRefreshAt: string | null;
+  sampleSizes: {
+    historicalMatches: number;
+    finishedMatches: number;
+  };
+  predictions: {
+    totalTracked: number;
+    settled: number;
+    unsettled: number;
+    avgBrier: number | null;
+    avgLogLoss: number | null;
+    avgClvPct: number | null;
+  };
+  latestEvaluation: {
+    modelName: string;
+    sportId: string;
+    sampleSize: number;
+    brierScore: number | null;
+    logLoss: number | null;
+    accuracy: number | null;
+    roiAvailable: boolean;
+    roiPct: number | null;
+    avgClvDelta: number | null;
+    createdAt: string;
+  } | null;
+  securityEvents: {
+    rateLimitEvents: number;
+    authFailures: number;
+    apiErrors: number;
+    validationErrors: number;
+  };
+  driftEvents: Array<{
+    id: string;
+    sport_id: string;
+    model_version_tag: string | null;
+    status: string;
+    psi_score: number | null;
+    delta_log_loss: number | null;
+    sample_size: number;
+    detected_at: string;
+  }>;
+  modelVersions: Array<{
+    id: string;
+    sport_id: string;
+    market_type: string;
+    version_tag: string;
+    is_active: number;
+    promotion_status: string;
+    val_log_loss: number | null;
+    holdout_log_loss: number | null;
+    train_size: number;
+    validation_size: number;
+    holdout_size: number;
+    created_at: string;
+  }>;
+}
+
+export function MonitoringSection() {
+  const [snap, setSnap] = useState<MonitoringSnapshot | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await fetch('/api/historical/monitoring');
+      if (!res.ok) throw new Error(`Monitoring API returned ${res.status}`);
+      setSnap(await res.json());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load monitoring snapshot');
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (error) {
+    return (
+      <div className="rounded-2xl bg-rose-500/10 border border-rose-500/35 p-5 text-xs text-rose-200">
+        {error}
+      </div>
+    );
+  }
+
+  if (!snap) {
+    return (
+      <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-6 text-xs text-slate-400">
+        Loading live SQLite monitoring metrics...
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-sky-400 text-xs font-medium">
+            <ShieldCheck className="w-4 h-4" /> Real-Time SQLite Monitoring
+          </div>
+          <h2 className="font-display font-bold text-xl text-white mt-1">
+            Sources, Accuracy, Drift, Quarantine &amp; Security Events
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            Every number below is read directly from the local SQLite database. Missing data renders as — instead of demo placeholders.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void load()}
+          disabled={busy}
+          className="h-9 px-3.5 rounded-lg bg-[#0E1830] border border-slate-700 text-xs text-slate-200 hover:text-white inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> Refresh
+        </button>
+      </div>
+
+      {/* Rate Limiter Honesty Banner */}
+      <div
+        className={`rounded-xl border p-3.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+          snap.rateLimiter.distributed
+            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+            : 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+        }`}
+      >
+        <span>
+          Rate Limiter Mode: <strong className="font-mono-num">{snap.rateLimiter.mode}</strong> ({snap.rateLimiter.provider})
+          {snap.rateLimiter.degradedReason ? ` — ${snap.rateLimiter.degradedReason}` : ''}
+        </span>
+        <span className="font-mono-num text-[11px] opacity-80">
+          Last refresh: {snap.lastDataRefreshAt ? snap.lastDataRefreshAt.slice(0, 19) : '—'}
+        </span>
+      </div>
+
+      {/* Core Live KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-4">
+          <div className="text-[11px] text-slate-400">Sample Sizes</div>
+          <div className="font-mono-num font-bold text-xl text-white mt-1">
+            {snap.sampleSizes.finishedMatches} / {snap.sampleSizes.historicalMatches}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">Finished / Total verified</div>
+        </div>
+        <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-4">
+          <div className="text-[11px] text-slate-400">Tracked Predictions</div>
+          <div className="font-mono-num font-bold text-xl text-sky-300 mt-1">
+            {snap.predictions.settled} / {snap.predictions.unsettled}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">Settled / Unsettled ({snap.predictions.totalTracked} total)</div>
+        </div>
+        <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-4">
+          <div className="text-[11px] text-slate-400">Live Brier / LogLoss / CLV</div>
+          <div className="font-mono-num font-bold text-base text-white mt-1.5">
+            {snap.predictions.avgBrier ?? '—'} / {snap.predictions.avgLogLoss ?? '—'} /{' '}
+            {snap.predictions.avgClvPct !== null ? `${snap.predictions.avgClvPct}%` : '—'}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">Settled tracked ledger only</div>
+        </div>
+        <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-4">
+          <div className="text-[11px] text-slate-400">Quarantine &amp; Security</div>
+          <div className="font-mono-num font-bold text-base text-amber-300 mt-1.5">
+            Q:{snap.quarantinedRecords} · 429:{snap.securityEvents.rateLimitEvents} · 401:{snap.securityEvents.authFailures}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            API Errors: {snap.securityEvents.apiErrors} · Hashed IP logs
+          </div>
+        </div>
+      </div>
+
+      {/* Latest Verified Backtest Evaluation */}
+      <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-5">
+        <h3 className="text-sm font-semibold text-white mb-2">Latest Saved Backtest Evaluation</h3>
+        {snap.latestEvaluation ? (
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs font-mono-num">
+            <div><span className="text-slate-500 block">Model</span>{snap.latestEvaluation.modelName}</div>
+            <div><span className="text-slate-500 block">Sport / n</span>{snap.latestEvaluation.sportId} ({snap.latestEvaluation.sampleSize})</div>
+            <div><span className="text-slate-500 block">Brier</span>{snap.latestEvaluation.brierScore ?? '—'}</div>
+            <div><span className="text-slate-500 block">LogLoss</span>{snap.latestEvaluation.logLoss ?? '—'}</div>
+            <div><span className="text-slate-500 block">ROI</span>{snap.latestEvaluation.roiAvailable && snap.latestEvaluation.roiPct !== null ? `${snap.latestEvaluation.roiPct}%` : 'insufficient_data'}</div>
+            <div><span className="text-slate-500 block">CLV Δ</span>{snap.latestEvaluation.avgClvDelta !== null ? `${snap.latestEvaluation.avgClvDelta}%` : '—'}</div>
+          </div>
+        ) : (
+          <div className="text-xs text-slate-400">No saved backtest evaluation recorded in SQLite yet.</div>
+        )}
+      </div>
+
+      {/* Data Source Reliability Table */}
+      <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-800/80 text-sm font-semibold text-white">
+          Data Source Reliability &amp; Completeness
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-[#0C1426] text-slate-400 border-b border-slate-800/80">
+              <tr>
+                <th className="py-2.5 px-4">Source</th>
+                <th className="py-2.5 px-3">Health</th>
+                <th className="py-2.5 px-3 text-right">Matches</th>
+                <th className="py-2.5 px-3 text-right">Complete</th>
+                <th className="py-2.5 px-3 text-right">Dup %</th>
+                <th className="py-2.5 px-3 text-right">Errors</th>
+                <th className="py-2.5 px-3 text-right">Quarantine</th>
+                <th className="py-2.5 px-4 text-right">Score</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {snap.dataSources.map((s) => (
+                <tr key={s.sourceId}>
+                  <td className="py-2 px-4 text-white">{s.name}</td>
+                  <td className="py-2 px-3 text-slate-300">{s.healthStatus}</td>
+                  <td className="py-2 px-3 text-right font-mono-num text-slate-300">{s.totalMatches}</td>
+                  <td className="py-2 px-3 text-right font-mono-num text-slate-300">{s.completenessPct !== null ? `${s.completenessPct}%` : '—'}</td>
+                  <td className="py-2 px-3 text-right font-mono-num text-slate-300">{s.duplicateRatePct !== null ? `${s.duplicateRatePct}%` : '—'}</td>
+                  <td className="py-2 px-3 text-right font-mono-num text-slate-300">{s.errorCount}</td>
+                  <td className="py-2 px-3 text-right font-mono-num text-amber-300">{s.quarantinedCount}</td>
+                  <td className="py-2 px-4 text-right font-mono-num text-sky-300">{s.qualityScore !== null ? `${s.qualityScore}/100` : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Model Drift & Recent Versions */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-800/80 text-sm font-semibold text-white">
+            Model Drift Events ({snap.driftEvents.length})
+          </div>
+          {snap.driftEvents.length === 0 ? (
+            <div className="p-5 text-xs text-slate-400">No drift checks recorded yet.</div>
+          ) : (
+            <div className="divide-y divide-slate-800/70 text-xs">
+              {snap.driftEvents.map((d) => (
+                <div key={d.id} className="px-5 py-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-white font-medium capitalize">{d.sport_id}</span>
+                    <span className="text-slate-500 ml-2 font-mono-num">{d.model_version_tag ?? '—'}</span>
+                  </div>
+                  <div className="font-mono-num text-slate-300">
+                    PSI:{d.psi_score ?? '—'} · ΔLL:{d.delta_log_loss ?? '—'} ·{' '}
+                    <span className={d.status === 'drift_detected' ? 'text-rose-300' : d.status === 'warning' ? 'text-amber-300' : 'text-emerald-300'}>
+                      {d.status}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-800/80 text-sm font-semibold text-white">
+            Recent Model Versions ({snap.modelVersions.length})
+          </div>
+          {snap.modelVersions.length === 0 ? (
+            <div className="p-5 text-xs text-slate-400">No versioned model runs recorded yet.</div>
+          ) : (
+            <div className="divide-y divide-slate-800/70 text-xs">
+              {snap.modelVersions.map((v) => (
+                <div key={v.id} className="px-5 py-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-white font-mono-num">{v.version_tag}</span>
+                    <span className="text-slate-500 ml-2">{v.sport_id}/{v.market_type}</span>
+                  </div>
+                  <div className="font-mono-num">
+                    <span className="text-slate-400 mr-2">LL:{v.val_log_loss ?? '—'}</span>
+                    <span className={v.is_active ? 'text-emerald-300 font-semibold' : 'text-slate-400'}>
+                      {v.is_active ? 'ACTIVE' : v.promotion_status}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

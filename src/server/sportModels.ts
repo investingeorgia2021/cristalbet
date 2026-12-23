@@ -257,6 +257,51 @@ export function buildBivariateScoreMatrix(
   return mat;
 }
 
+function evalSingleAhLine(
+  mat: number[][],
+  line: number
+): { win: number; push: number; loss: number } {
+  const EPS = 1e-9;
+  let win = 0,
+    push = 0,
+    loss = 0;
+  for (let i = 0; i < mat.length; i++) {
+    for (let j = 0; j < mat[i].length; j++) {
+      const p = mat[i][j];
+      const diff = i - j + line;
+      if (diff > EPS) win += p;
+      else if (diff < -EPS) loss += p;
+      else push += p;
+    }
+  }
+  return { win, push, loss };
+}
+
+function evalSingleOuLine(
+  mat: number[][],
+  line: number
+): { over: number; push: number; under: number } {
+  const EPS = 1e-9;
+  let over = 0,
+    push = 0,
+    under = 0;
+  for (let i = 0; i < mat.length; i++) {
+    for (let j = 0; j < mat[i].length; j++) {
+      const p = mat[i][j];
+      const diff = i + j - line;
+      if (diff > EPS) over += p;
+      else if (diff < -EPS) under += p;
+      else push += p;
+    }
+  }
+  return { over, push, under };
+}
+
+function isQuarterLine(line: number): boolean {
+  const q = Math.round(line * 4);
+  return Math.abs(line * 4 - q) < 1e-6 && Math.abs(q % 2) === 1;
+}
+
 export function extractMarketsFromMatrix(
   mat: number[][],
   ouLine: number,
@@ -267,19 +312,18 @@ export function extractMarketsFromMatrix(
   away: number;
   over: number;
   under: number;
+  ouPush: number;
   bttsYes: number;
   bttsNo: number;
   ahHome: number;
   ahAway: number;
+  ahPush: number;
   topScores: Array<{ score: string; prob: number }>;
 } {
   let home = 0,
     draw = 0,
     away = 0,
-    over = 0,
-    bttsYes = 0,
-    ahHome = 0,
-    ahPush = 0;
+    bttsYes = 0;
   const scores: Array<{ score: string; prob: number }> = [];
 
   for (let i = 0; i < mat.length; i++) {
@@ -288,28 +332,55 @@ export function extractMarketsFromMatrix(
       if (i > j) home += p;
       else if (i === j) draw += p;
       else away += p;
-      if (i + j > ouLine) over += p;
       if (i >= 1 && j >= 1) bttsYes += p;
-      const diff = i - j + ahLine;
-      if (diff > 0) ahHome += p;
-      else if (diff === 0) ahPush += p;
       if (i <= 5 && j <= 5) scores.push({ score: `${i}-${j}`, prob: p });
     }
   }
-  // Remove push weight to express conditional 2-way Asian Handicap probability
-  const ahDenom = Math.max(1e-6, 1 - ahPush);
+
+  // Exact Asian Handicap handling for integer (push), half-line, and quarter-line (.25/.75) split-stake lines
+  const ahSplit = isQuarterLine(ahLine)
+    ? (() => {
+        const l1 = evalSingleAhLine(mat, ahLine - 0.25);
+        const l2 = evalSingleAhLine(mat, ahLine + 0.25);
+        return {
+          win: 0.5 * (l1.win + l2.win),
+          push: 0.5 * (l1.push + l2.push),
+          loss: 0.5 * (l1.loss + l2.loss),
+        };
+      })()
+    : evalSingleAhLine(mat, ahLine);
+  const ahDenom = Math.max(1e-9, ahSplit.win + ahSplit.loss);
+  const ahHomeCond = Math.max(0, Math.min(1, ahSplit.win / ahDenom));
+
+  // Exact Over/Under handling for integer (push), half-line, and quarter-line (.25/.75) split-stake totals
+  const ouSplit = isQuarterLine(ouLine)
+    ? (() => {
+        const l1 = evalSingleOuLine(mat, ouLine - 0.25);
+        const l2 = evalSingleOuLine(mat, ouLine + 0.25);
+        return {
+          over: 0.5 * (l1.over + l2.over),
+          push: 0.5 * (l1.push + l2.push),
+          under: 0.5 * (l1.under + l2.under),
+        };
+      })()
+    : evalSingleOuLine(mat, ouLine);
+  const ouDenom = Math.max(1e-9, ouSplit.over + ouSplit.under);
+  const overCond = Math.max(0, Math.min(1, ouSplit.over / ouDenom));
+
   scores.sort((a, b) => b.prob - a.prob);
 
   return {
     home,
     draw,
     away,
-    over,
-    under: Math.max(0, 1 - over),
+    over: overCond,
+    under: Math.max(0, Math.min(1, 1 - overCond)),
+    ouPush: Number(ouSplit.push.toFixed(6)),
     bttsYes,
     bttsNo: Math.max(0, 1 - bttsYes),
-    ahHome: Math.max(0, Math.min(1, ahHome / ahDenom)),
-    ahAway: Math.max(0, Math.min(1, 1 - ahHome / ahDenom)),
+    ahHome: ahHomeCond,
+    ahAway: Math.max(0, Math.min(1, 1 - ahHomeCond)),
+    ahPush: Number(ahSplit.push.toFixed(6)),
     topScores: scores.slice(0, 8).map((s) => ({
       score: s.score,
       prob: Number((s.prob * 100).toFixed(2)),

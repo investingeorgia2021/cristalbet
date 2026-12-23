@@ -838,15 +838,17 @@ export function evaluateSportMarkets(sportId = 'football', leagueName?: string):
 // Fitting & pruning see ONLY post-warmup trainSlice; valSlice and testSlice are scored independently out-of-sample.
 export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: string; folds?: number }) {
   const { profile, steps } = buildSportChronologicalSteps(params.sportId, params.leagueName);
-  const folds = Math.max(2, Math.min(5, params.folds ?? 4));
+  const folds = Math.max(2, Math.min(5, Math.floor(params.folds ?? 4)));
   if (steps.length < 36) {
     return {
+      status: 'insufficient_data' as const,
       sportId: profile.sportId,
       sportLabel: profile.label,
       totalMatches: steps.length,
       folds: [],
       summary: null,
       prunedEnsemble: null,
+      leakageAudit: null,
       warnings: [
         `Need at least 36 finished verified ${profile.label} matches for disjoint train/val/test rolling time-series cross-validation (currently ${steps.length}).`,
       ],
@@ -904,6 +906,13 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
     bestSingleLogLoss: number;
     deltaVsBestSingle: number;
     activeModels: string[];
+    perModelMetrics: Array<{
+      model: string;
+      logLoss: number;
+      brier: number;
+      accuracy: number;
+      ece: number | null;
+    }>;
   }> = [];
 
   for (let f = 0; f < folds; f++) {
@@ -917,17 +926,18 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
 
     if (trainSlice.length < 8 || valSlice.length < 8 || testSlice.length === 0) continue;
 
-    // Enforce strict chronological ordering across train -> val -> test boundaries
+    // Enforce STRICT chronological ordering (no shared kickoff timestamp across split boundaries!)
     const trainLastMs = Date.parse(trainSlice[trainSlice.length - 1].match.kickoff_at);
     const valFirstMs = Date.parse(valSlice[0].match.kickoff_at);
     const valLastMs = Date.parse(valSlice[valSlice.length - 1].match.kickoff_at);
     const testFirstMs = Date.parse(testSlice[0].match.kickoff_at);
     if (
-      Number.isFinite(trainLastMs) &&
-      Number.isFinite(valFirstMs) &&
-      Number.isFinite(valLastMs) &&
-      Number.isFinite(testFirstMs) &&
-      (trainLastMs > valFirstMs || valLastMs > testFirstMs)
+      !Number.isFinite(trainLastMs) ||
+      !Number.isFinite(valFirstMs) ||
+      !Number.isFinite(valLastMs) ||
+      !Number.isFinite(testFirstMs) ||
+      trainLastMs >= valFirstMs ||
+      valLastMs >= testFirstMs
     ) {
       continue;
     }
@@ -942,13 +952,27 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
 
     // Independently score validation window (never seen by fitPrunedEnsemble)
     const valEv = evalWeights(valSlice, fit.weights, fit.activeModels);
-    // Independently score unseen future test window
+    // Independently score unseen future test window (read-only evaluation; never used for tuning/selection)
     const ensEv = evalWeights(testSlice, fit.weights, fit.activeModels);
 
     let bestM = profile.eligibleModels[0];
     let bestLl = Infinity;
+    const perModelMetrics: Array<{
+      model: string;
+      logLoss: number;
+      brier: number;
+      accuracy: number;
+      ece: number | null;
+    }> = [];
     for (const m of profile.eligibleModels) {
       const mEv = evalTripletSlice(testSlice, (s) => s.preds[m], profile.allowDraw);
+      perModelMetrics.push({
+        model: m,
+        logLoss: Number(mEv.logLoss.toFixed(4)),
+        brier: Number(mEv.brier.toFixed(4)),
+        accuracy: Number(mEv.accuracy.toFixed(1)),
+        ece: mEv.ece,
+      });
       if (mEv.logLoss < bestLl) {
         bestLl = mEv.logLoss;
         bestM = m;
@@ -981,7 +1005,24 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
       bestSingleLogLoss: Number(bestLl.toFixed(4)),
       deltaVsBestSingle: Number((bestLl - ensEv.logLoss).toFixed(4)),
       activeModels: fit.activeModels,
+      perModelMetrics,
     });
+  }
+
+  if (foldRows.length === 0) {
+    return {
+      status: 'insufficient_data' as const,
+      sportId: profile.sportId,
+      sportLabel: profile.label,
+      totalMatches: steps.length,
+      folds: [],
+      summary: null,
+      prunedEnsemble: null,
+      leakageAudit: null,
+      warnings: [
+        `Could not construct strictly disjoint chronological train < validation < test folds from ${steps.length} ${profile.label} matches (check for duplicate kickoff timestamps across split boundaries).`,
+      ],
+    };
   }
 
   // Final pruned ensemble fitted strictly on post-warmup Train window (20%..60%), never seeing validation (60%..80%) or holdout (80%..100%)
@@ -997,21 +1038,35 @@ export function runRollingTimeSeriesCV(params: { sportId: string; leagueName?: s
   const meanAcc = avg(foldRows.map((r) => r.ensembleAccuracy));
   const eceVals = foldRows.map((r) => r.ensembleEce).filter((v): v is number => v !== null);
 
+  const trainPrecedesVal = foldRows.every((r) => Date.parse(r.trainTo) < Date.parse(r.valFrom));
+  const valPrecedesTest = foldRows.every((r) => Date.parse(r.valTo) < Date.parse(r.testFrom));
+  const testFoldsDisjoint = foldRows.every(
+    (r, idx) => idx === 0 || Date.parse(foldRows[idx - 1].testTo) < Date.parse(r.testFrom)
+  );
+
   return {
+    status: 'ok' as const,
     sportId: profile.sportId,
     sportLabel: profile.label,
     totalMatches: steps.length,
     folds: foldRows,
-    summary: foldRows.length
-      ? {
-          avgValLogLoss: meanValLl !== null ? Number(meanValLl.toFixed(4)) : null,
-          avgLogLoss: meanLl !== null ? Number(meanLl.toFixed(4)) : null,
-          avgBrier: meanBrier !== null ? Number(meanBrier.toFixed(4)) : null,
-          avgAccuracy: meanAcc !== null ? Number(meanAcc.toFixed(1)) : null,
-          avgEce: eceVals.length ? Number((eceVals.reduce((a, b) => a + b, 0) / eceVals.length).toFixed(4)) : null,
-        }
-      : null,
+    summary: {
+      avgValLogLoss: meanValLl !== null ? Number(meanValLl.toFixed(4)) : null,
+      avgLogLoss: meanLl !== null ? Number(meanLl.toFixed(4)) : null,
+      avgBrier: meanBrier !== null ? Number(meanBrier.toFixed(4)) : null,
+      avgAccuracy: meanAcc !== null ? Number(meanAcc.toFixed(1)) : null,
+      avgEce: eceVals.length ? Number((eceVals.reduce((a, b) => a + b, 0) / eceVals.length).toFixed(4)) : null,
+    },
     prunedEnsemble: finalFit,
+    leakageAudit: {
+      strictChronological: trainPrecedesVal && valPrecedesTest && testFoldsDisjoint,
+      trainPrecedesVal,
+      valPrecedesTest,
+      testFoldsDisjoint,
+      fitWindow: 'post_warmup_train_only',
+      valWindow: 'independent_validation_only',
+      testWindow: 'independent_future_reporting_only',
+    },
     warnings: [
       'Expanding time-series CV strictly separates train < validation < test chronologically in every fold: fitPrunedEnsemble sees ONLY post-warmup train observations; validation and test windows are each scored independently out-of-sample.',
     ],
@@ -1319,6 +1374,7 @@ export function computeCrystalbetClvSummary(sportId = 'all') {
   const bmAll = summarizeClvPairs(bm.all);
 
   return {
+    status: cb.marketRows + bm.marketRows > 0 ? ('ok' as const) : ('insufficient_data' as const),
     sampleCount: cb.marketRows + bm.marketRows,
     legCount: cb.all.length + bm.all.length,
     excludedIncompleteCount,

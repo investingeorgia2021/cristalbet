@@ -67,7 +67,9 @@ export function getAdminAuthStatus(): {
 }
 
 export function requireAdmin(req: Request, res: Response, next: () => void) {
-  const supplied = req.header('authorization')?.replace(/^Bearer\s+/i, '').trim() ?? '';
+  const rawAuth = req.header('authorization') ?? '';
+  const bearerMatch = /^Bearer\s+(\S+)$/i.exec(rawAuth.trim());
+  const supplied = bearerMatch ? bearerMatch[1].trim() : '';
   const envToken = process.env.SPORTS_ADMIN_TOKEN?.trim();
 
   // Configured SPORTS_ADMIN_TOKEN always takes precedence

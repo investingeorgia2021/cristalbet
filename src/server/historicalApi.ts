@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import path from 'node:path';
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
   db,
@@ -44,6 +45,27 @@ import {
   retrainAndPromoteModel,
   runRollingTimeSeriesCV,
 } from './quantEngine.ts';
+import {
+  createHybridRateLimiter,
+  getRateLimiterStatus,
+  logSecurityEvent,
+} from './rateLimiter.ts';
+import {
+  evaluateAndCompareCalibrators,
+  getActiveCalibrator,
+  type CalibrationPoint,
+} from './calibrationEngine.ts';
+import {
+  computeRiskAnalytics,
+  evaluateRecommendationDecision,
+} from './quantRiskEngine.ts';
+import {
+  evaluateTrackedPredictions,
+  getMonitoringSnapshot,
+  getSourceReliabilityReport,
+  listQuarantineItems,
+  runQuarantineScan,
+} from './predictionEvalEngine.ts';
 
 const VALID_TARGETS: ImportTargetType[] = [
   'historical_matches',
@@ -59,30 +81,7 @@ function sendErr(res: Response, status: number, message: string) {
 
 const SPORT_SLUG_RE = /^[a-z0-9-]{2,40}$/;
 
-function createRateLimiter(bucketName: string, maxRequests: number, windowMs: number) {
-  const hits = new Map<string, number[]>();
-  const MAX_KEYS = 5000;
-  return (req: Request, res: Response, next: NextFunction) => {
-    const now = Date.now();
-    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
-    const key = `${bucketName}:${ip}`;
-    const prev = hits.get(key) ?? [];
-    const fresh = prev.filter((ts) => now - ts < windowMs);
-    if (fresh.length >= maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - fresh[0])) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      sendErr(res, 429, 'Too many requests. Please slow down and try again.');
-      return;
-    }
-    fresh.push(now);
-    hits.set(key, fresh);
-    if (hits.size > MAX_KEYS) {
-      const oldestKey = hits.keys().next().value;
-      if (oldestKey) hits.delete(oldestKey);
-    }
-    next();
-  };
-}
+// Rate limiting delegates to hybrid Redis/memory_degraded store in ./rateLimiter.ts
 
 function limitPayloadBytes(maxBytes: number) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -106,11 +105,15 @@ function limitPayloadBytes(maxBytes: number) {
   };
 }
 
-const authRateLimit = createRateLimiter('admin-auth', 12, 60_000);
-const compareRateLimit = createRateLimiter('models-compare', 30, 60_000);
-const predictRateLimit = createRateLimiter('models-predict', 60, 60_000);
-const backtestRateLimit = createRateLimiter('backtest-run', 20, 60_000);
+const authRateLimit = createHybridRateLimiter('admin-auth', 12, 60_000);
+const compareRateLimit = createHybridRateLimiter('models-compare', 25, 60_000);
+const predictRateLimit = createHybridRateLimiter('models-predict', 60, 60_000);
+const backtestRateLimit = createHybridRateLimiter('backtest-run', 10, 60_000);
+const rollingRateLimit = createHybridRateLimiter('backtest-rolling', 12, 60_000);
+const riskRateLimit = createHybridRateLimiter('risk-analyze', 40, 60_000);
+const calibrationRateLimit = createHybridRateLimiter('calibration-eval', 12, 60_000);
 const smallJsonGuard = limitPayloadBytes(16_384);
+const mediumJsonGuard = limitPayloadBytes(131_072);
 
 export function registerHistoricalApi(app: Express) {
   // ---------------- Admin Auth Status & First-Run Claim ----------------
@@ -157,6 +160,14 @@ export function registerHistoricalApi(app: Express) {
       if (a.length > 0 && a.length === b.length && timingSafeEqual(a, b)) {
         res.json({ ok: true, mode: 'env_token', token: expected });
       } else {
+        logSecurityEvent({
+          eventType: 'auth_failure',
+          endpoint: req.path,
+          method: req.method,
+          statusCode: 401,
+          ip: req.ip || req.socket?.remoteAddress || 'unknown',
+          detail: 'invalid_env_token',
+        });
         sendErr(res, 401, 'Invalid SPORTS_ADMIN_TOKEN.');
       }
       return;
@@ -169,6 +180,14 @@ export function registerHistoricalApi(app: Express) {
       | { password_hash: string }
       | undefined;
     if (!row || !verifyPassword(password, row.password_hash)) {
+      logSecurityEvent({
+        eventType: 'auth_failure',
+        endpoint: req.path,
+        method: req.method,
+        statusCode: 401,
+        ip: req.ip || req.socket?.remoteAddress || 'unknown',
+        detail: 'invalid_admin_password',
+      });
       sendErr(res, 401, 'Invalid admin password.');
       return;
     }
@@ -273,7 +292,7 @@ export function registerHistoricalApi(app: Express) {
     }
 
     res.json({
-      databasePath: dbPath,
+      databasePath: path.basename(dbPath),
       storageWarning:
         'SQLite persists only on a mounted persistent filesystem (set DATA_DIR). Ephemeral containers discard local files on restart.',
       migrations: getAppliedMigrations(),
@@ -761,17 +780,54 @@ export function registerHistoricalApi(app: Express) {
     next();
   }, (req, res) => {
     const b = req.body ?? {};
-    const sportId = safeText(b.sportId, 40) || 'football';
+    if (typeof b !== 'object' || Array.isArray(b)) {
+      sendErr(res, 400, 'Request body must be a JSON object.');
+      return;
+    }
+    const sportId = (safeText(b.sportId, 40) || 'football').toLowerCase();
+    if (!SPORT_SLUG_RE.test(sportId)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
     const leagueName = safeText(b.leagueName, 120) || undefined;
     const dateFrom = safeText(b.dateFrom, 20) || undefined;
     const dateTo = safeText(b.dateTo, 20) || undefined;
+    if (dateFrom && !isValidIsoDate(dateFrom)) {
+      sendErr(res, 400, 'Invalid dateFrom ISO date.');
+      return;
+    }
+    if (dateTo && !isValidIsoDate(dateTo)) {
+      sendErr(res, 400, 'Invalid dateTo ISO date.');
+      return;
+    }
+    if (b.modelName !== undefined && !VALID_MODELS.includes(b.modelName)) {
+      sendErr(res, 400, `Invalid modelName. Expected one of: ${VALID_MODELS.join(', ')}`);
+      return;
+    }
+    if (b.splitPolicy !== undefined && !['walk_forward', 'chronological_split'].includes(b.splitPolicy)) {
+      sendErr(res, 400, 'Invalid splitPolicy. Expected walk_forward or chronological_split.');
+      return;
+    }
+    if (b.bookmakerScope !== undefined && !['all', 'crystalbet', 'benchmark'].includes(b.bookmakerScope)) {
+      sendErr(res, 400, 'Invalid bookmakerScope. Expected all, crystalbet, or benchmark.');
+      return;
+    }
+    const rawMinEdge = b.minEdgePct !== undefined ? Number(b.minEdgePct) : 3;
+    if (!Number.isFinite(rawMinEdge) || rawMinEdge < 0 || rawMinEdge > 25) {
+      sendErr(res, 400, 'minEdgePct must be a number between 0 and 25.');
+      return;
+    }
+    const rawCommission = b.commissionPct !== undefined ? Number(b.commissionPct) : 0;
+    if (!Number.isFinite(rawCommission) || rawCommission < 0 || rawCommission > 25) {
+      sendErr(res, 400, 'commissionPct must be a number between 0 and 25.');
+      return;
+    }
     const modelName: ModelName = VALID_MODELS.includes(b.modelName) ? b.modelName : 'ensemble';
     const splitPolicy = b.splitPolicy === 'chronological_split' ? 'chronological_split' : 'walk_forward';
     const bookmakerScope =
       b.bookmakerScope === 'crystalbet' || b.bookmakerScope === 'benchmark'
         ? b.bookmakerScope
         : 'all';
-    const minEdgePct = Number.isFinite(Number(b.minEdgePct)) ? Number(b.minEdgePct) : 3;
 
     const report = runBacktestEvaluation({
       sportId,
@@ -781,7 +837,8 @@ export function registerHistoricalApi(app: Express) {
       modelName,
       splitPolicy,
       bookmakerScope,
-      minEdgePct,
+      minEdgePct: rawMinEdge,
+      commissionPct: rawCommission,
       saveEvaluation: Boolean(b.saveEvaluation),
       optimizeWeights: b.optimizeWeights !== false,
     });
@@ -903,11 +960,25 @@ export function registerHistoricalApi(app: Express) {
     res.json(evaluateSportMarkets(sportId, leagueName === 'all' ? undefined : leagueName));
   });
 
-  app.get('/api/historical/backtest/rolling', (req, res) => {
-    const sportId = safeText(req.query.sport, 40) || 'football';
+  app.get('/api/historical/backtest/rolling', rollingRateLimit, (req, res) => {
+    const sportId = (safeText(req.query.sport, 40) || 'football').toLowerCase();
+    if (!SPORT_SLUG_RE.test(sportId)) {
+      sendErr(res, 400, 'Invalid sport parameter.');
+      return;
+    }
     const leagueName = safeText(req.query.league, 120) || undefined;
-    const folds = Number(req.query.folds) || 4;
-    res.json(runRollingTimeSeriesCV({ sportId, leagueName: leagueName === 'all' ? undefined : leagueName, folds }));
+    const rawFolds = req.query.folds !== undefined ? Number(req.query.folds) : 4;
+    if (!Number.isFinite(rawFolds) || rawFolds < 2 || rawFolds > 5) {
+      sendErr(res, 400, 'folds parameter must be an integer between 2 and 5.');
+      return;
+    }
+    res.json(
+      runRollingTimeSeriesCV({
+        sportId,
+        leagueName: leagueName === 'all' ? undefined : leagueName,
+        folds: Math.floor(rawFolds),
+      })
+    );
   });
 
   // ---------------- Model Registry, Controlled Retraining & Rollback ----------------
@@ -917,8 +988,12 @@ export function registerHistoricalApi(app: Express) {
     res.json({ versions: listModelVersions(sportId, marketType) });
   });
 
-  app.post('/api/historical/models/retrain', requireAdmin, (req, res) => {
-    const sportId = safeText(req.body?.sportId, 40) || 'football';
+  app.post('/api/historical/models/retrain', requireAdmin, smallJsonGuard, (req, res) => {
+    const sportId = (safeText(req.body?.sportId, 40) || 'football').toLowerCase();
+    if (!SPORT_SLUG_RE.test(sportId)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
     const leagueName = safeText(req.body?.leagueName, 120) || undefined;
     try {
       res.json(retrainAndPromoteModel({ sportId, leagueName: leagueName === 'all' ? undefined : leagueName }));
@@ -927,7 +1002,7 @@ export function registerHistoricalApi(app: Express) {
     }
   });
 
-  app.post('/api/historical/models/rollback', requireAdmin, (req, res) => {
+  app.post('/api/historical/models/rollback', requireAdmin, smallJsonGuard, (req, res) => {
     const versionId = safeText(req.body?.versionId, 80);
     if (!versionId) {
       sendErr(res, 400, 'versionId is required.');
@@ -936,7 +1011,8 @@ export function registerHistoricalApi(app: Express) {
     try {
       res.json({ ok: true, version: rollbackModelVersion(versionId) });
     } catch (err) {
-      sendErr(res, 404, err instanceof Error ? err.message : 'Rollback failed.');
+      const msg = err instanceof Error ? err.message : 'Rollback failed.';
+      sendErr(res, msg.includes('not found') ? 404 : 400, msg);
     }
   });
 
@@ -946,16 +1022,22 @@ export function registerHistoricalApi(app: Express) {
     res.json(listTrackedPredictions(limit));
   });
 
-  app.post('/api/historical/predictions/track', requireAdmin, (req, res) => {
+  app.post('/api/historical/predictions/track', requireAdmin, smallJsonGuard, (req, res) => {
     const b = req.body ?? {};
-    const sportId = safeText(b.sportId, 40) || 'football';
+    const sportId = (safeText(b.sportId, 40) || 'football').toLowerCase();
+    if (!SPORT_SLUG_RE.test(sportId)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
     const homeTeam = safeText(b.homeTeam, 120);
     const awayTeam = safeText(b.awayTeam, 120);
+    const requestedLeague = safeText(b.leagueName, 120);
+    const requestedKickoff = safeText(b.kickoffAt, 40);
     if (!homeTeam || !awayTeam) {
       sendErr(res, 400, 'homeTeam and awayTeam are required.');
       return;
     }
-    const canonicalSport = sportId.toLowerCase() === 'ice-hockey' ? 'hockey' : sportId.toLowerCase();
+    const canonicalSport = sportId === 'ice-hockey' ? 'hockey' : sportId;
     const homeNorm = normalizeName(homeTeam);
     const awayNorm = normalizeName(awayTeam);
     const nowMs = Date.now();
@@ -996,13 +1078,27 @@ export function registerHistoricalApi(app: Express) {
         sendErr(res, 400, 'Requested matchId teams do not match homeTeam/awayTeam.');
         return;
       }
+      if (requestedLeague && normalizeName(explicitRow.league_name) !== normalizeName(requestedLeague)) {
+        sendErr(res, 400, 'Requested matchId does not match the specified leagueName.');
+        return;
+      }
       const koMs = Date.parse(explicitRow.kickoff_at);
+      if (requestedKickoff) {
+        const reqKoMs = Date.parse(requestedKickoff);
+        if (!Number.isFinite(reqKoMs) || !Number.isFinite(koMs) || Math.abs(koMs - reqKoMs) > 60_000) {
+          sendErr(res, 400, 'Requested matchId kickoffAt does not match the stored fixture kickoff.');
+          return;
+        }
+      }
       if (explicitRow.status !== 'prematch' || !Number.isFinite(koMs) || koMs <= nowMs) {
         sendErr(res, 400, 'New forecasts may only be associated with upcoming prematch fixtures.');
         return;
       }
       matchRow = explicitRow;
     } else {
+      const leagueClause = requestedLeague ? 'AND LOWER(league_name) = LOWER(?)' : '';
+      const queryArgs: string[] = [canonicalSport, homeNorm, awayNorm, nowIso];
+      if (requestedLeague) queryArgs.push(requestedLeague);
       const candidates = db
         .prepare(
           `SELECT id, sport_id, league_name, home_team_norm, away_team_norm, kickoff_at, status, source_type
@@ -1013,14 +1109,20 @@ export function registerHistoricalApi(app: Express) {
              AND away_team_norm = ?
              AND status = 'prematch'
              AND kickoff_at > ?
+             ${leagueClause}
            ORDER BY kickoff_at ASC
            LIMIT 5`
         )
-        .all(canonicalSport, homeNorm, awayNorm, nowIso) as Array<NonNullable<typeof matchRow>>;
+        .all(...queryArgs) as Array<NonNullable<typeof matchRow>>;
 
       matchRow = candidates.find((c) => {
         const koMs = Date.parse(c.kickoff_at);
-        return Number.isFinite(koMs) && koMs > nowMs;
+        if (!Number.isFinite(koMs) || koMs <= nowMs) return false;
+        if (requestedKickoff) {
+          const reqKoMs = Date.parse(requestedKickoff);
+          if (!Number.isFinite(reqKoMs) || Math.abs(koMs - reqKoMs) > 60_000) return false;
+        }
+        return true;
       });
     }
 
@@ -1035,7 +1137,7 @@ export function registerHistoricalApi(app: Express) {
     const row = recordTrackedPrediction({
       matchId: matchRow?.id ?? null,
       sportId: canonicalSport,
-      leagueName: matchRow?.league_name ?? (safeText(b.leagueName, 120) || null),
+      leagueName: matchRow?.league_name ?? (requestedLeague || null),
       homeTeam: pred.homeTeam,
       awayTeam: pred.awayTeam,
       kickoffAt: matchRow?.kickoff_at ?? null,
@@ -1061,7 +1163,145 @@ export function registerHistoricalApi(app: Express) {
     res.status(201).json({ ok: true, tracked: row, associatedMatchId: matchRow?.id ?? null });
   });
 
-  app.post('/api/historical/predictions/settle', requireAdmin, (_req, res) => {
+  app.post('/api/historical/predictions/settle', requireAdmin, smallJsonGuard, (_req, res) => {
     res.json(settleTrackedPredictions());
+  });
+
+  // ---------------- Hardening: Monitoring, Evaluation, Calibration, Risk, Drift & Quarantine ----------------
+  app.get('/api/historical/monitoring', (_req, res) => {
+    res.json(getMonitoringSnapshot());
+  });
+
+  app.get('/api/historical/sources/reliability', (_req, res) => {
+    res.json(getSourceReliabilityReport());
+  });
+
+  app.get('/api/historical/predictions/evaluation', requireAdmin, (req, res) => {
+    const sportId = safeText(req.query.sport, 40) || undefined;
+    const leagueName = safeText(req.query.league, 120) || undefined;
+    const marketType = safeText(req.query.market, 20) || undefined;
+    res.json(evaluateTrackedPredictions({ sportId, leagueName, marketType }));
+  });
+
+  app.get('/api/historical/calibration/active', (req, res) => {
+    const sportId = (safeText(req.query.sport, 40) || 'football').toLowerCase();
+    const marketType = safeText(req.query.market, 20) || '1X2';
+    res.json({ calibrator: getActiveCalibrator(sportId, marketType) });
+  });
+
+  app.post(
+    '/api/historical/calibration/evaluate',
+    calibrationRateLimit,
+    mediumJsonGuard,
+    (req, res, next) => {
+      if (Boolean(req.body?.persistBest)) {
+        requireAdmin(req, res, next);
+        return;
+      }
+      next();
+    },
+    (req, res) => {
+      const b = req.body ?? {};
+      const sportId = (safeText(b.sportId, 40) || 'football').toLowerCase();
+      if (!SPORT_SLUG_RE.test(sportId)) {
+        sendErr(res, 400, 'Invalid sportId format.');
+        return;
+      }
+      const marketType = safeText(b.marketType, 20) || '1X2';
+      const parsePoints = (raw: unknown): CalibrationPoint[] | null => {
+        if (!Array.isArray(raw) || raw.length > 5000) return null;
+        const out: CalibrationPoint[] = [];
+        for (const item of raw) {
+          const p = Number(item?.prob);
+          const y = Number(item?.outcome);
+          if (!Number.isFinite(p) || p <= 0 || p >= 1 || (y !== 0 && y !== 1)) return null;
+          out.push({ prob: p, outcome: y as 0 | 1 });
+        }
+        return out;
+      };
+      const calibrationSlice = parsePoints(b.calibrationSlice);
+      const holdoutSlice = parsePoints(b.holdoutSlice);
+      if (!calibrationSlice || !holdoutSlice) {
+        sendErr(res, 400, 'calibrationSlice and holdoutSlice must be arrays of { prob: (0,1), outcome: 0|1 } (max 5000).');
+        return;
+      }
+      res.json(
+        evaluateAndCompareCalibrators({
+          sportId,
+          marketType,
+          calibrationSlice,
+          holdoutSlice,
+          persistBest: Boolean(b.persistBest),
+        })
+      );
+    }
+  );
+
+  app.post('/api/historical/risk/analyze', riskRateLimit, smallJsonGuard, (req, res) => {
+    const b = req.body ?? {};
+    const probability = Number(b.probability);
+    const odds = Number(b.odds);
+    if (!Number.isFinite(probability) || probability <= 0 || probability >= 1) {
+      sendErr(res, 400, 'probability must be strictly between 0 and 1.');
+      return;
+    }
+    if (!Number.isFinite(odds) || odds <= 1.01 || odds > 1000) {
+      sendErr(res, 400, 'odds must be a decimal value greater than 1.01.');
+      return;
+    }
+    const kellyMultiplier = b.kellyMultiplier !== undefined ? Number(b.kellyMultiplier) : 0.25;
+    const maxExposureCapPct = b.maxExposureCapPct !== undefined ? Number(b.maxExposureCapPct) : 5;
+    const bankrollUnits = b.bankrollUnits !== undefined ? Number(b.bankrollUnits) : 100;
+    const commissionPct = b.commissionPct !== undefined ? Number(b.commissionPct) : 0;
+    if (!Number.isFinite(kellyMultiplier) || !Number.isFinite(maxExposureCapPct) || !Number.isFinite(bankrollUnits) || !Number.isFinite(commissionPct)) {
+      sendErr(res, 400, 'Numeric risk parameters must be finite.');
+      return;
+    }
+    const risk = computeRiskAnalytics({
+      probability,
+      odds,
+      kellyMultiplier,
+      maxExposureCapPct,
+      bankrollUnits,
+      commissionPct,
+    });
+    const includeDecision = b.sampleSize !== undefined && b.minTeamMatches !== undefined;
+    const decision = includeDecision
+      ? evaluateRecommendationDecision({
+          sampleSize: Math.max(0, Number(b.sampleSize) || 0),
+          minTeamMatches: Math.max(0, Number(b.minTeamMatches) || 0),
+          modelAgreementPct: Number(b.modelAgreementPct ?? 60),
+          dataQualityScore: Number(b.dataQualityScore ?? 60),
+          calibrationEce: b.calibrationEce !== undefined && b.calibrationEce !== null ? Number(b.calibrationEce) : null,
+          marketMarginPct: b.marketMarginPct !== undefined && b.marketMarginPct !== null ? Number(b.marketMarginPct) : null,
+          oddsVerified: Boolean(b.oddsVerified),
+          bayesianCredibleWidthPct: Number(b.bayesianCredibleWidthPct ?? 20),
+          expectedValuePct: risk.expectedValuePct,
+          liquidityScore: b.liquidityScore !== undefined && b.liquidityScore !== null ? Number(b.liquidityScore) : null,
+        })
+      : null;
+
+    res.json({ risk, decision });
+  });
+
+  app.get('/api/historical/models/drift', (req, res) => {
+    const sportId = safeText(req.query.sport, 40) || undefined;
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 25));
+    const events = sportId && sportId !== 'all'
+      ? db.prepare('SELECT * FROM model_drift_events WHERE sport_id = ? ORDER BY detected_at DESC LIMIT ?').all(sportId, limit)
+      : db.prepare('SELECT * FROM model_drift_events ORDER BY detected_at DESC LIMIT ?').all(limit);
+    res.json({
+      rateLimiter: getRateLimiterStatus(),
+      events,
+    });
+  });
+
+  app.get('/api/historical/quarantine', requireAdmin, (req, res) => {
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+    res.json({ items: listQuarantineItems(limit) });
+  });
+
+  app.post('/api/historical/quarantine/scan', requireAdmin, smallJsonGuard, (_req, res) => {
+    res.json(runQuarantineScan());
   });
 }

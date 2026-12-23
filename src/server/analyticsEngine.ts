@@ -11,6 +11,7 @@ import {
 } from './sportModels.ts';
 import { getActiveModelVersion } from './modelRegistry.ts';
 import { runDataQualityAudit } from './dataQuality.ts';
+import { settleSelectionProfit } from './quantRiskEngine.ts';
 
 export type ModelName =
   | 'elo'
@@ -197,6 +198,7 @@ export interface BacktestParams {
   splitPolicy: 'walk_forward' | 'chronological_split';
   bookmakerScope: 'all' | 'crystalbet' | 'benchmark';
   minEdgePct?: number;
+  commissionPct?: number;
   saveEvaluation?: boolean;
   optimizeWeights?: boolean;
 }
@@ -224,6 +226,14 @@ export interface BreakdownRow {
   marketBrier: number | null;
 }
 
+export interface RoiBreakdownRow {
+  key: string;
+  sampleSize: number;
+  roiPct: number;
+  totalProfitUnits: number;
+  avgMarginPct: number | null;
+}
+
 export interface BacktestReport {
   evaluationId: string | null;
   modelName: ModelName;
@@ -248,16 +258,23 @@ export interface BacktestReport {
   periodBreakdown: BreakdownRow[];
   learnedWeights: LearnedWeightsRecord | null;
   roiAvailable: boolean;
+  roiStatus: 'ok' | 'insufficient_data';
   roiEligibleSample: number;
+  roiExcludedIncompleteCount: number;
+  commissionPct: number;
   roiPct: number | null;
   totalProfitUnits: number | null;
   maxDrawdownUnits: number | null;
   stdDevUnits: number | null;
   avgClvDelta: number | null;
+  roiBreakdownByBookmaker: RoiBreakdownRow[];
+  roiBreakdownByLeague: RoiBreakdownRow[];
+  roiBreakdownByMarket: RoiBreakdownRow[];
   equityCurve: EquityPoint[];
   assumptions: {
     bookmakerScope: string;
     minEdgePct: number;
+    commissionPct: number;
     stakePolicy: string;
     leakagePrevention: string;
     weightingMethod: string;
@@ -1748,6 +1765,10 @@ function wilsonConfidenceInterval(hits: number, n: number): [number, number] {
   return [Math.max(0, center - margin), Math.min(1, center + margin)];
 }
 
+export type VerifiedOddsStatus = 'verified_closing' | 'opening_only' | 'current_only' | 'incomplete';
+
+// Strict odds loader: NEVER falls back via COALESCE(closing, current, opening) for real ROI!
+// Opening, closing, and current odds are stored separately with provenance, timestamp, and status.
 function loadOddsByMatchMap(
   bookmakerScope: 'all' | 'crystalbet' | 'benchmark',
   marketType: '1X2' | 'ML' = '1X2'
@@ -1758,40 +1779,78 @@ function loadOddsByMatchMap(
       : bookmakerScope === 'benchmark'
       ? 'AND ho.is_crystalbet = 0'
       : '';
-  const rows = db
+  const rawRows = db
     .prepare(`
       SELECT ho.match_id, b.name AS bookmaker_name, ho.is_crystalbet, ho.market_type,
-             COALESCE(ho.closing_home, ho.current_home, ho.opening_home) AS h_odds,
-             COALESCE(ho.closing_draw, ho.current_draw, ho.opening_draw) AS d_odds,
-             COALESCE(ho.closing_away, ho.current_away, ho.opening_away) AS a_odds,
+             ho.source_type, ho.provider_id,
              ho.opening_home, ho.opening_draw, ho.opening_away, ho.opening_at,
+             ho.current_home, ho.current_draw, ho.current_away,
              ho.closing_home, ho.closing_draw, ho.closing_away, ho.closing_at
       FROM historical_odds ho
       JOIN bookmakers b ON b.id = ho.bookmaker_id
       WHERE ho.source_type != 'demo' AND ho.odds_phase = 'prematch' AND ho.market_type = ? ${oddsScopeClause}
-      ORDER BY ho.is_crystalbet DESC, ho.updated_at DESC
+      ORDER BY ho.is_crystalbet DESC, (ho.closing_at IS NOT NULL) DESC, ho.updated_at DESC
     `)
     .all(marketType) as Array<{
     match_id: string;
     bookmaker_name: string;
     is_crystalbet: number;
     market_type: '1X2' | 'ML';
-    h_odds: number | null;
-    d_odds: number | null;
-    a_odds: number | null;
+    source_type: string;
+    provider_id: string | null;
     opening_home: number | null;
     opening_draw: number | null;
     opening_away: number | null;
     opening_at: string | null;
+    current_home: number | null;
+    current_draw: number | null;
+    current_away: number | null;
     closing_home: number | null;
     closing_draw: number | null;
     closing_away: number | null;
     closing_at: string | null;
   }>;
 
-  const map = new Map<string, (typeof rows)[number]>();
-  for (const r of rows) {
-    if (!map.has(r.match_id)) map.set(r.match_id, r);
+  type EnrichedOddsRow = (typeof rawRows)[number] & {
+    odds_status: VerifiedOddsStatus;
+    h_odds: number | null; // strictly verified closing odds ONLY (null if unverified!)
+    d_odds: number | null;
+    a_odds: number | null;
+  };
+
+  const map = new Map<string, EnrichedOddsRow>();
+  for (const r of rawRows) {
+    if (map.has(r.match_id)) continue;
+    const is3Way = r.market_type === '1X2';
+    const hasCompleteClose =
+      Boolean(r.closing_at && Number.isFinite(Date.parse(r.closing_at))) &&
+      r.closing_home !== null && r.closing_home > 1 &&
+      r.closing_away !== null && r.closing_away > 1 &&
+      (!is3Way || (r.closing_draw !== null && r.closing_draw > 1));
+    const hasCompleteOpen =
+      Boolean(r.opening_at && Number.isFinite(Date.parse(r.opening_at))) &&
+      r.opening_home !== null && r.opening_home > 1 &&
+      r.opening_away !== null && r.opening_away > 1 &&
+      (!is3Way || (r.opening_draw !== null && r.opening_draw > 1));
+    const hasCurrent =
+      r.current_home !== null && r.current_home > 1 &&
+      r.current_away !== null && r.current_away > 1;
+
+    const odds_status: VerifiedOddsStatus = hasCompleteClose
+      ? 'verified_closing'
+      : hasCompleteOpen
+      ? 'opening_only'
+      : hasCurrent
+      ? 'current_only'
+      : 'incomplete';
+
+    map.set(r.match_id, {
+      ...r,
+      odds_status,
+      h_odds: hasCompleteClose ? r.closing_home : null,
+      d_odds: hasCompleteClose ? r.closing_draw : null,
+      a_odds: hasCompleteClose ? r.closing_away : null,
+    });
   }
   return map;
 }
@@ -1838,19 +1897,26 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
       periodBreakdown: [],
       learnedWeights: null,
       roiAvailable: false,
+      roiStatus: 'insufficient_data',
       roiEligibleSample: 0,
+      roiExcludedIncompleteCount: 0,
+      commissionPct: Math.max(0, Math.min(25, Number(params.commissionPct ?? 0))),
       roiPct: null,
       totalProfitUnits: null,
       maxDrawdownUnits: null,
       stdDevUnits: null,
       avgClvDelta: null,
+      roiBreakdownByBookmaker: [],
+      roiBreakdownByLeague: [],
+      roiBreakdownByMarket: [],
       equityCurve: [],
       assumptions: {
         bookmakerScope: params.bookmakerScope,
         minEdgePct,
-        stakePolicy: 'Flat 1.0 unit stake only when verified historical odds exist and model edge >= minEdgePct',
+        commissionPct: Math.max(0, Math.min(25, Number(params.commissionPct ?? 0))),
+        stakePolicy: 'Flat 1.0 unit stake only when verified closing odds with timestamp exist and model edge >= minEdgePct',
         leakagePrevention: 'Strict chronological ordering; ratings & GBDT updated ONLY after each fixture outcome is scored',
-        weightingMethod: 'Out-of-sample simplex log-loss optimization on validation window (never test holdout)',
+        weightingMethod: 'Out-of-sample simplex log-loss optimization on train window (never validation or holdout)',
       },
       warnings,
     };
@@ -1956,6 +2022,11 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
   const periodAgg = new Map<string, { n: number; brier: number; ll: number; hits: number; mBrier: number; mN: number }>();
 
   let roiEligibleSample = 0;
+  let roiExcludedIncompleteCount = 0;
+  const commissionPct = Math.max(0, Math.min(25, Number(params.commissionPct ?? 0)));
+  const roiByBook = new Map<string, { n: number; profit: number; marginSum: number; marginN: number }>();
+  const roiByLeague = new Map<string, { n: number; profit: number; marginSum: number; marginN: number }>();
+  const roiByMarket = new Map<string, { n: number; profit: number; marginSum: number; marginN: number }>();
   const unitProfits: number[] = [];
   const clvDeltas: number[] = [];
   let cumUnits = 0;
@@ -2075,7 +2146,12 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
     let stake: number | null = null;
     let profit: number | null = null;
 
-    if (oddsRow && oddsRow.h_odds && oddsRow.a_odds) {
+    // Count odds rows excluded from real ROI due to missing verified closing timestamp or incomplete legs
+    if (oddsRow && oddsRow.odds_status !== 'verified_closing') {
+      roiExcludedIncompleteCount++;
+    }
+
+    if (oddsRow && oddsRow.odds_status === 'verified_closing' && oddsRow.h_odds && oddsRow.a_odds) {
       const candidates: Array<{ sel: 'home' | 'draw' | 'away'; prob: number; odds: number | null }> = [
         { sel: 'home', prob: p.home, odds: oddsRow.h_odds },
         { sel: 'draw', prob: p.draw, odds: oddsRow.d_odds },
@@ -2124,9 +2200,29 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
         clvDelta = clvRes.valid ? clvRes.clvPct : null;
         if (clvDelta !== null) clvDeltas.push(clvDelta);
         stake = 1;
-        profit = chosen.sel === s.actual ? chosen.odds - 1 : -1;
+        profit = settleSelectionProfit({
+          stake,
+          odds: chosen.odds,
+          outcome: chosen.sel === s.actual ? 'win' : 'loss',
+          commissionPct,
+        });
         unitProfits.push(profit);
         cumUnits += profit;
+
+        const addRoiAgg = (map: typeof roiByBook, key: string) => {
+          const prev = map.get(key) ?? { n: 0, profit: 0, marginSum: 0, marginN: 0 };
+          prev.n++;
+          prev.profit += profit as number;
+          if (mCalc.marginPct !== null) {
+            prev.marginSum += mCalc.marginPct;
+            prev.marginN++;
+          }
+          map.set(key, prev);
+        };
+        addRoiAgg(roiByBook, oddsRow.bookmaker_name);
+        addRoiAgg(roiByLeague, m.league_name);
+        addRoiAgg(roiByMarket, oddsRow.market_type);
+
         if (cumUnits > peakUnits) peakUnits = cumUnits;
         const dd = peakUnits - cumUnits;
         if (dd > maxDrawdown) maxDrawdown = dd;
@@ -2351,17 +2447,42 @@ export function runBacktestEvaluation(params: BacktestParams): BacktestReport {
     periodBreakdown,
     learnedWeights: weightsRecord,
     roiAvailable,
+    roiStatus: roiAvailable ? 'ok' : 'insufficient_data',
     roiEligibleSample,
+    roiExcludedIncompleteCount,
+    commissionPct,
     roiPct,
     totalProfitUnits,
     maxDrawdownUnits,
     stdDevUnits,
     avgClvDelta,
+    roiBreakdownByBookmaker: Array.from(roiByBook.entries()).map(([key, v]) => ({
+      key,
+      sampleSize: v.n,
+      roiPct: Number(((v.profit / v.n) * 100).toFixed(2)),
+      totalProfitUnits: Number(v.profit.toFixed(2)),
+      avgMarginPct: v.marginN > 0 ? Number((v.marginSum / v.marginN).toFixed(2)) : null,
+    })),
+    roiBreakdownByLeague: Array.from(roiByLeague.entries()).map(([key, v]) => ({
+      key,
+      sampleSize: v.n,
+      roiPct: Number(((v.profit / v.n) * 100).toFixed(2)),
+      totalProfitUnits: Number(v.profit.toFixed(2)),
+      avgMarginPct: v.marginN > 0 ? Number((v.marginSum / v.marginN).toFixed(2)) : null,
+    })),
+    roiBreakdownByMarket: Array.from(roiByMarket.entries()).map(([key, v]) => ({
+      key,
+      sampleSize: v.n,
+      roiPct: Number(((v.profit / v.n) * 100).toFixed(2)),
+      totalProfitUnits: Number(v.profit.toFixed(2)),
+      avgMarginPct: v.marginN > 0 ? Number((v.marginSum / v.marginN).toFixed(2)) : null,
+    })),
     equityCurve: roiAvailable ? equityCurve : [],
     assumptions: {
       bookmakerScope: params.bookmakerScope,
       minEdgePct,
-      stakePolicy: 'Flat 1.0 unit stake only when verified historical odds exist and edge >= minEdgePct',
+      commissionPct,
+      stakePolicy: 'Flat 1.0 unit stake only when verified closing odds with timestamp exist (zero current_* fallback) and edge >= minEdgePct',
       leakagePrevention: 'Strict chronological ordering; ratings & GBDT updated ONLY after each fixture outcome is scored',
       weightingMethod: `${weightsRecord?.method ?? 'default_equal'}${calibration.length ? ` · ECE ${((computeExpectedCalibrationError(calibration) ?? 0) * 100).toFixed(2)}%` : ''}`,
     },

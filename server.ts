@@ -15,6 +15,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const app = express();
+const trustProxyHops =
+  process.env.TRUST_PROXY !== undefined ? Number(process.env.TRUST_PROXY) || 1 : 1;
+app.set('trust proxy', trustProxyHops);
 app.use(express.json({ limit: '8mb' }));
 
 // Persistent SQLite-backed sports data, historical intelligence engine, odds history, backtesting, and CSV/Excel imports.

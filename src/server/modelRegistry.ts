@@ -273,6 +273,14 @@ export function rollbackModelVersion(versionId: string): ModelVersionRecord {
   const marketType = String(target.market_type);
   const leagueFilter = String(target.league_filter);
 
+  if (String(target.promotion_status) === 'rejected') {
+    throw new Error('Cannot roll back to a rejected model version that failed validation gates.');
+  }
+  if (target.val_log_loss === null || !Number.isFinite(Number(target.val_log_loss))) {
+    throw new Error('Cannot roll back to an unvalidated model version without validation Log Loss.');
+  }
+  const rollbackAt = new Date().toISOString();
+
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
@@ -281,8 +289,8 @@ export function rollbackModelVersion(versionId: string): ModelVersionRecord {
     ).run(sportId, marketType, leagueFilter, versionId);
 
     db.prepare(
-      "UPDATE model_versions SET is_active = 1, promotion_status = 'active', promotion_reason = COALESCE(promotion_reason, '') || ' [Manual rollback activated]' WHERE id = ?"
-    ).run(versionId);
+      "UPDATE model_versions SET is_active = 1, promotion_status = 'active', promotion_reason = COALESCE(promotion_reason, '') || ? WHERE id = ?"
+    ).run(` [Manual rollback activated at ${rollbackAt}]`, versionId);
 
     db.prepare(`
       INSERT INTO ensemble_model_weights(
@@ -499,14 +507,15 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
           | undefined;
 
         if (closing) {
+          // Use strictly matched same-row opening & closing odds from the same match/market/bookmaker (zero cross-snapshot mixing!)
           const outcome = row.most_likely_outcome;
           const resClv = computeMarketTrueClv({
             marketType: closing.market_type,
             outcome,
             opening: {
-              home: cbSnap.homeOdds ?? closing.opening_home,
-              draw: cbSnap.drawOdds ?? closing.opening_draw,
-              away: cbSnap.awayOdds ?? closing.opening_away,
+              home: closing.opening_home,
+              draw: closing.opening_draw,
+              away: closing.opening_away,
               at: closing.opening_at,
             },
             closing: {

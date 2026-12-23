@@ -14,7 +14,14 @@ async function main() {
   const { runMigrations, getAppliedMigrations } = await import('../src/server/migrations.ts');
   const { db } = await import('../src/server/db.ts');
   const { registerHistoricalApi } = await import('../src/server/historicalApi.ts');
-  const { computeTrueClv, computeMarketTrueClv } = await import('../src/server/sportModels.ts');
+  const {
+    computeTrueClv,
+    computeMarketTrueClv,
+    buildBivariateScoreMatrix,
+    extractMarketsFromMatrix,
+    assessConfidence,
+    getSportProfile,
+  } = await import('../src/server/sportModels.ts');
   const {
     registerCandidateModelVersion,
     recordTrackedPrediction,
@@ -35,13 +42,13 @@ async function main() {
     Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}`,
   };
 
-  console.log('A) Migration idempotency (v1 -> v6)...');
+  console.log('A) Migration idempotency (v1 -> v7)...');
   const mig1 = runMigrations();
   const mig2 = runMigrations();
-  assert.equal(mig1.currentVersion, 6, 'Expected schema version 6');
+  assert.equal(mig1.currentVersion, 7, 'Expected schema version 7');
   assert.equal(mig2.applied.length, 0, 'Second migration run must apply 0 migrations');
-  assert.equal(getAppliedMigrations().length, 6);
-  console.log('   PASS: Migrations v1..v6 idempotent.');
+  assert.equal(getAppliedMigrations().length, 7);
+  console.log('   PASS: Migrations v1..v7 idempotent.');
 
   // Helper to insert matches
   const insertMatch = db.prepare(`
@@ -148,8 +155,9 @@ async function main() {
     false
   );
 
-  // Empty DB CLV summary returns nulls (never invents CLV)
+  // Empty DB CLV summary returns nulls & insufficient_data status (never invents CLV)
   const emptyClv = computeCrystalbetClvSummary('football');
+  assert.equal(emptyClv.status, 'insufficient_data');
   assert.equal(emptyClv.sampleCount, 0);
   assert.equal(emptyClv.legCount, 0);
   assert.equal(emptyClv.crystalbetAvgClvPct, null);
@@ -631,7 +639,158 @@ async function main() {
     }
     assert.equal(got429, true, 'Rate limiter must return 429 on repeated login attempts');
     assert.equal(hasRetryAfter, true, '429 response must include Retry-After header');
+
+    // Heavy backtest rate limiter & validation checks
+    const badFolds = await fetch(`${base}/api/historical/backtest/rolling?sport=football&folds=99`);
+    assert.equal(badFolds.status, 400, 'Out-of-range folds must be rejected with 400');
+    const badEdge = await fetch(`${base}/api/historical/backtest/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sportId: 'football', minEdgePct: 99 }),
+    });
+    assert.equal(badEdge.status, 400, 'minEdgePct > 25 must be rejected with 400');
+    const badDate = await fetch(`${base}/api/historical/backtest/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sportId: 'football', dateFrom: 'not-a-date' }),
+    });
+    assert.equal(badDate.status, 400, 'Invalid dateFrom must be rejected with 400');
+    let btGot429 = false;
+    for (let i = 0; i < 15; i++) {
+      const r = await fetch(`${base}/api/historical/backtest/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sportId: 'basketball', saveEvaluation: false }),
+      });
+      if (r.status === 429) {
+        btGot429 = true;
+        break;
+      }
+    }
+    assert.equal(btGot429, true, 'Heavy /backtest/run must enforce stricter 429 rate limit');
     console.log('   PASS: Input validation (400), payload limit (413), and rate limiting (429 + Retry-After) verified.');
+
+    console.log('I) Testing Negative Auth Scenarios, League/Kickoff matchId Checks, Rollback Rejection & Overview Redaction...');
+    const negAuthHeaders: Array<Record<string, string>> = [
+      {},
+      { Authorization: '' },
+      { Authorization: 'Bearer ' },
+      { Authorization: `Basic ${process.env.SPORTS_ADMIN_TOKEN}` },
+      { Authorization: `${process.env.SPORTS_ADMIN_TOKEN}` }, // missing Bearer prefix
+      { Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}x` },
+      { Authorization: 'Bearer totally-wrong-token' },
+    ];
+    for (const h of negAuthHeaders) {
+      const res = await fetch(`${base}/api/historical/predictions/tracked`, { headers: h });
+      assert.equal(res.status, 401, `Negative auth header ${JSON.stringify(h)} must return 401`);
+    }
+
+    // Overview must NOT leak full server filesystem path
+    const ovJson = await (await fetch(`${base}/api/historical/overview`)).json();
+    assert.ok(
+      typeof ovJson.databasePath === 'string' && !ovJson.databasePath.includes('/') && !ovJson.databasePath.includes('\\'),
+      `Public overview must not leak full filesystem path (got ${ovJson.databasePath})`
+    );
+
+    // Mismatched leagueName or kickoffAt with explicit future matchId -> 400
+    const assocMatchId = 'm-league-ko-check';
+    const assocKo = new Date(Date.now() + 8 * 3600_000).toISOString();
+    insertMatch.run(assocMatchId, 'football', 'SerieA', '2026', assocKo, assocKo.slice(0, 10), 'Milan', 'Inter', 'milan', 'inter', 'prematch', null, null);
+    const badLeague = await fetch(`${base}/api/historical/predictions/track`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({ sportId: 'football', homeTeam: 'Milan', awayTeam: 'Inter', leagueName: 'Premier League', matchId: assocMatchId }),
+    });
+    assert.equal(badLeague.status, 400, 'Mismatched leagueName with matchId must be rejected with 400');
+
+    const badKo = await fetch(`${base}/api/historical/predictions/track`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({ sportId: 'football', homeTeam: 'Milan', awayTeam: 'Inter', kickoffAt: '2026-12-31T23:59:59Z', matchId: assocMatchId }),
+    });
+    assert.equal(badKo.status, 400, 'Mismatched kickoffAt with matchId must be rejected with 400');
+
+    // Rolling back to a REJECTED model version must fail with 400
+    const rbRejected = await fetch(`${base}/api/historical/models/rollback`, {
+      method: 'POST',
+      headers: authHeader,
+      body: JSON.stringify({ versionId: badInitial.record.id }),
+    });
+    assert.equal(rbRejected.status, 400, 'Rollback to rejected unvalidated version must be denied with 400');
+    console.log('   PASS: All negative auth headers (401), league/kickoff validation, path redaction, and rollback rejection verified.');
+
+    console.log('J) Testing Rolling CV status/perModelMetrics, Quarter-Line AH/OU Math, Normalization & Data Quality Confidence...');
+    // Insufficient data returns explicit status: 'insufficient_data'
+    const smallCv = runRollingTimeSeriesCV({ sportId: 'tennis', folds: 4 });
+    assert.equal(smallCv.status, 'insufficient_data');
+    assert.equal(smallCv.folds.length, 0);
+
+    // Full basketball CV verifies status='ok', leakageAudit, and perModelMetrics on every fold
+    assert.equal(bbCv.status, 'ok');
+    assert.ok(bbCv.leakageAudit?.strictChronological === true);
+    for (const f of bbCv.folds) {
+      assert.ok(Array.isArray(f.perModelMetrics) && f.perModelMetrics.length >= 2, 'Each fold must record per-model metrics');
+      for (const pm of f.perModelMetrics) {
+        assert.ok(Number.isFinite(pm.logLoss) && Number.isFinite(pm.brier) && Number.isFinite(pm.accuracy));
+      }
+    }
+
+    // Mathematical verification of bivariate matrix, 1X2, BTTS, integer push, and quarter-line AH/OU
+    const mat = buildBivariateScoreMatrix(1.6, 1.1, 10, -0.05);
+    const matSum = mat.flat().reduce((a, b) => a + b, 0);
+    assert.ok(Math.abs(matSum - 1.0) < 1e-6, `Bivariate matrix must sum to 1.0, got ${matSum}`);
+
+    const mZero = extractMarketsFromMatrix(mat, 2.5, 0.0);
+    assert.ok(Math.abs(mZero.home + mZero.draw + mZero.away - 1.0) < 1e-6, '1X2 must sum to 1.0');
+    assert.ok(Math.abs(mZero.bttsYes + mZero.bttsNo - 1.0) < 1e-6, 'BTTS must sum to 1.0');
+    assert.ok(Math.abs(mZero.over + mZero.under - 1.0) < 1e-6, 'O/U must sum to 1.0');
+    assert.ok(Math.abs(mZero.ahPush - mZero.draw) < 1e-5, 'AH 0.0 push probability must equal draw probability');
+
+    // Quarter-line AH -0.25 identity: P(win) / (P(win) + 0.5*P(draw) + P(loss))
+    const mQ = extractMarketsFromMatrix(mat, 2.25, -0.25);
+    const expectedAhHomeQ = mZero.home / (mZero.home + 0.5 * mZero.draw + mZero.away);
+    assert.ok(Math.abs(mQ.ahHome - expectedAhHomeQ) < 1e-6, `AH -0.25 must match exact split-stake formula (${mQ.ahHome} vs ${expectedAhHomeQ})`);
+    assert.ok(Math.abs(mQ.ahPush - 0.5 * mZero.draw) < 1e-5, 'AH -0.25 push share must equal 0.5 * P(draw)');
+    assert.ok(Math.abs(mQ.ahHome + mQ.ahAway - 1.0) < 1e-6);
+
+    // Quarter-line O/U 2.25: push equals 0.5 * P(total == 2)
+    let pTot2 = 0;
+    for (let i = 0; i < mat.length; i++) {
+      for (let j = 0; j < mat[i].length; j++) {
+        if (i + j === 2) pTot2 += mat[i][j];
+      }
+    }
+    assert.ok(Math.abs(mQ.ouPush - 0.5 * pTot2) < 1e-5, 'O/U 2.25 push share must equal 0.5 * P(total==2)');
+
+    // Sport parameter isolation
+    assert.equal(getSportProfile('football').allowDraw, true);
+    assert.equal(getSportProfile('basketball').allowDraw, false);
+    assert.equal(getSportProfile('tennis').allowDraw, false);
+    assert.equal(getSportProfile('volleyball').allowDraw, false);
+
+    // Data quality strictly impacts model confidence score
+    const confHighDq = assessConfidence({
+      modelAgreementPct: 80,
+      minTeamMatches: 15,
+      totalSportMatches: 150,
+      dataQualityScore: 95,
+      historicalEce: 0.03,
+      marketDivergencePp: 3,
+      bayesianCredibleWidthPct: 14,
+      usingLearnedWeights: true,
+    });
+    const confLowDq = assessConfidence({
+      modelAgreementPct: 80,
+      minTeamMatches: 15,
+      totalSportMatches: 150,
+      dataQualityScore: 20,
+      historicalEce: 0.03,
+      marketDivergencePp: 3,
+      bayesianCredibleWidthPct: 14,
+      usingLearnedWeights: true,
+    });
+    assert.ok(confLowDq.score < confHighDq.score, 'Lower dataQualityScore must strictly reduce confidence score');
+    console.log('   PASS: Rolling CV statuses/metrics, AH/OU quarter-line math, sport isolation, and DQ confidence impact verified.');
   } finally {
     server.close();
   }

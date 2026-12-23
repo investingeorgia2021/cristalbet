@@ -18,5 +18,11 @@ jobs:
         run: npm install --no-package-lock
       - name: Typecheck
         run: npm run lint
+      - name: Historical engine verification (isolated SQLite)
+        run: npx tsx scripts/verify-historical-engine.ts
+      - name: Critical audit verification (isolated SQLite)
+        run: npx tsx scripts/verify-critical-audit.ts
+      - name: Hardening suite verification (isolated SQLite)
+        run: npx tsx scripts/verify-hardening-suite.ts
       - name: Build
         run: npm run build

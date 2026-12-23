@@ -605,6 +605,77 @@ const MIGRATIONS: MigrationSpec[] = [
       END;
     `,
   },
+  {
+    version: 7,
+    name: 'quarantine_security_calibration_drift',
+    sql: `
+      CREATE TABLE IF NOT EXISTS data_quarantine (
+        id TEXT PRIMARY KEY,
+        entity_type TEXT NOT NULL CHECK(entity_type IN ('match', 'odds', 'stats')),
+        entity_id TEXT NOT NULL,
+        source_id TEXT,
+        severity TEXT NOT NULL CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+        reason TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'quarantined' CHECK(status IN ('quarantined', 'resolved', 'ignored')),
+        detected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        resolved_at TEXT,
+        UNIQUE(entity_type, entity_id, reason)
+      );
+      CREATE INDEX IF NOT EXISTS dq_status_idx ON data_quarantine(status, detected_at);
+      CREATE INDEX IF NOT EXISTS dq_source_idx ON data_quarantine(source_id);
+
+      CREATE TABLE IF NOT EXISTS api_security_events (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL CHECK(event_type IN ('rate_limit', 'auth_failure', 'api_error', 'validation_error')),
+        endpoint TEXT NOT NULL,
+        method TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        ip_hash TEXT NOT NULL,
+        detail TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS sec_events_type_time_idx ON api_security_events(event_type, created_at);
+
+      CREATE TABLE IF NOT EXISTS probability_calibrators (
+        id TEXT PRIMARY KEY,
+        sport_id TEXT NOT NULL,
+        market_type TEXT NOT NULL,
+        method TEXT NOT NULL CHECK(method IN ('platt', 'isotonic', 'beta')),
+        params_json TEXT NOT NULL,
+        cal_sample_size INTEGER NOT NULL,
+        holdout_sample_size INTEGER NOT NULL,
+        raw_holdout_log_loss REAL,
+        cal_holdout_log_loss REAL,
+        raw_holdout_brier REAL,
+        cal_holdout_brier REAL,
+        raw_holdout_ece REAL,
+        cal_holdout_ece REAL,
+        is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
+        status TEXT NOT NULL CHECK(status IN ('active', 'rejected', 'archived')),
+        reason TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS cal_sport_active_idx ON probability_calibrators(sport_id, market_type, is_active);
+
+      CREATE TABLE IF NOT EXISTS model_drift_events (
+        id TEXT PRIMARY KEY,
+        sport_id TEXT NOT NULL,
+        model_version_tag TEXT,
+        status TEXT NOT NULL CHECK(status IN ('ok', 'warning', 'drift_detected', 'insufficient_data')),
+        baseline_log_loss REAL,
+        recent_log_loss REAL,
+        delta_log_loss REAL,
+        baseline_brier REAL,
+        recent_brier REAL,
+        psi_score REAL,
+        sample_size INTEGER NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        detected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS drift_sport_time_idx ON model_drift_events(sport_id, detected_at);
+    `,
+  },
 ];
 
 const DEFAULT_SPORTS: Array<[string, string]> = [

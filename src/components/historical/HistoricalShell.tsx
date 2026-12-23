@@ -37,6 +37,7 @@ import {
 import {
   DataQualitySection,
   ModelGovernanceSection,
+  MonitoringSection,
   PredictionTrackingSection,
 } from './GovernanceViews';
 
@@ -53,7 +54,8 @@ type EngineSection =
   | 'import-center'
   | 'data-quality'
   | 'governance'
-  | 'tracking';
+  | 'tracking'
+  | 'monitoring';
 
 interface AdminStatus {
   mode: 'env_token' | 'claimed_password' | 'unclaimed';
@@ -74,6 +76,7 @@ const SECTIONS: Array<{ id: EngineSection; label: string; icon: typeof Database 
   { id: 'data-quality', label: '11. Data Quality & Audit', icon: ShieldCheck },
   { id: 'governance', label: '12. Sport Models & Versions', icon: Cpu },
   { id: 'tracking', label: '13. Prediction Tracking', icon: Activity },
+  { id: 'monitoring', label: '14. Live Monitoring', icon: ShieldCheck },
 ];
 
 export function HistoricalShell({ language }: { language: Language }) {
@@ -351,6 +354,7 @@ export function HistoricalShell({ language }: { language: Language }) {
           {section === 'tracking' && (
             <PredictionTrackingSection adminToken={adminToken} onNotify={notify} />
           )}
+          {section === 'monitoring' && <MonitoringSection />}
         </div>
       </div>
     </div>
