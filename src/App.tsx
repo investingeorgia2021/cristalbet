@@ -27,6 +27,7 @@ import { SavedView } from './components/SavedView';
 import { SearchModal } from './components/SearchModal';
 import { Footer } from './components/Footer';
 import { DataHub } from './components/DataHub';
+import { HistoricalShell } from './components/historical/HistoricalShell';
 
 const STORAGE_LANG = 'crystal_sports_lang';
 const STORAGE_SAVED = 'crystal_sports_saved_ids';
@@ -172,6 +173,7 @@ export default function App() {
         onSelectSport={handleSelectSport}
         onSelectStatusMode={handleSelectStatusMode}
         onOpenData={() => { setActiveView('data'); scrollToTop(); }}
+        onOpenIntelligence={() => { setActiveView('intelligence'); scrollToTop(); }}
         onOpenAnalytics={() => {
           setActiveView('analytics');
           scrollToTop();
@@ -335,6 +337,7 @@ export default function App() {
 
         {activeView === 'analytics' && <AnalyticsDashboard language={language} />}
         {activeView === 'data' && <DataHub language={language} />}
+        {activeView === 'intelligence' && <HistoricalShell language={language} />}
 
         {activeView === 'saved' && (
           <SavedView

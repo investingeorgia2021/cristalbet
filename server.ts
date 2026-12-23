@@ -5,6 +5,8 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { registerSportsApi } from './src/server/sportsDb.ts';
+import { registerHistoricalApi } from './src/server/historicalApi.ts';
+import { initSchedulerFromDb } from './src/server/scheduler.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,10 +15,12 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const app = express();
-app.use(express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '8mb' }));
 
-// Persistent SQLite-backed sports data, manual CRUD, odds history and CSV imports.
+// Persistent SQLite-backed sports data, historical intelligence engine, odds history, backtesting, and CSV/Excel imports.
 registerSportsApi(app);
+registerHistoricalApi(app);
+initSchedulerFromDb();
 
 app.post('/api/analyze-match', async (req, res) => {
   try {

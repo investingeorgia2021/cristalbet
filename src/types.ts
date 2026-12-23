@@ -13,7 +13,7 @@ export type MarketType = '1x2' | 'totals' | 'btts';
 
 export type Language = 'en' | 'ka';
 
-export type PageView = 'home' | 'matches' | 'match-detail' | 'analytics' | 'saved' | 'data';
+export type PageView = 'home' | 'matches' | 'match-detail' | 'analytics' | 'saved' | 'data' | 'intelligence';
 
 export interface OddsTriple {
   home: number;
