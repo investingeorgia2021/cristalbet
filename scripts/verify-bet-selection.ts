@@ -40,7 +40,7 @@ async function main() {
   console.log('1) Testing Migration v10 idempotency & empty-DB honest defaults...');
   const m1 = runMigrations();
   const m2 = runMigrations();
-  assert.equal(m1.currentVersion, 11);
+  assert.equal(m1.currentVersion, 12);
   assert.equal(m2.applied.length, 0);
 
   const emptyDash = getBetSelectionDashboard();

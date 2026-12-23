@@ -42,6 +42,9 @@ interface TournamentRun {
   sportId: string;
   marketType: string;
   status: string;
+  evaluationScheme?: string;
+  eceMethod?: string;
+  walkForwardFolds?: number;
   sampleSize: number;
   trainSize: number;
   valSize: number;
@@ -55,8 +58,13 @@ interface TournamentRun {
     holdoutLogLoss?: number;
     holdoutBrier?: number;
     beatsBestSingleOnVal?: boolean;
+    promotionEligible?: boolean;
     promoted?: boolean;
+    activeModelDeployed?: boolean;
+    deploymentStatus?: string;
   };
+  promotionEligible?: boolean;
+  deploymentStatus?: string;
   ensemblePromoted: boolean;
   ensembleReason: string;
   warnings: string[];
@@ -519,7 +527,7 @@ export function Stage3IntelligenceSection({
           </h3>
           {latestTourn && (
             <span className="text-[11px] font-mono text-slate-400">
-              {latestTourn.sportId} · n={latestTourn.sampleSize} (train {latestTourn.trainSize} / val {latestTourn.valSize} / holdout {latestTourn.holdoutSize})
+              {latestTourn.sportId} · n={latestTourn.sampleSize} (train {latestTourn.trainSize} / val {latestTourn.valSize} / holdout {latestTourn.holdoutSize}) · folds={latestTourn.walkForwardFolds ?? 0} · ece={latestTourn.eceMethod ?? 'binary_home_win'}
             </span>
           )}
         </div>
@@ -532,8 +540,10 @@ export function Stage3IntelligenceSection({
         ) : (
           <div className="space-y-3">
             <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3 text-xs text-slate-300">
-              <strong className={latestTourn.ensemblePromoted ? 'text-emerald-300' : 'text-amber-300'}>
-                {latestTourn.ensemblePromoted ? 'Ensemble Promoted: ' : 'Ensemble Kept Standby: '}
+              <strong className={latestTourn.promotionEligible ? 'text-emerald-300' : 'text-amber-300'}>
+                {latestTourn.promotionEligible
+                  ? 'Eligible Shadow Candidate (Not Auto-Deployed): '
+                  : 'Not Eligible / Standby: '}
               </strong>
               {latestTourn.ensembleReason}
             </div>
@@ -547,7 +557,7 @@ export function Stage3IntelligenceSection({
                     <th className="py-2 pr-3 font-medium">Val ECE</th>
                     <th className="py-2 pr-3 font-medium">Holdout LL</th>
                     <th className="py-2 pr-3 font-medium">Overfit Gap</th>
-                    <th className="py-2 pr-3 font-medium">p-value</th>
+                    <th className="py-2 pr-3 font-medium">p-value (t-HAC)</th>
                     <th className="py-2 font-medium">BMA Wt</th>
                   </tr>
                 </thead>

@@ -56,12 +56,12 @@ async function main() {
   const { scanAndSelectBets } = await import('../src/server/betSelectionEngine.ts');
   const { registerHistoricalApi } = await import('../src/server/historicalApi.ts');
 
-  console.log('1) Testing Migration v11 idempotency & schema tables...');
+  console.log('1) Testing Migration v12 idempotency & schema tables...');
   const m1 = runMigrations();
   const m2 = runMigrations();
-  assert.equal(m1.currentVersion, 11, `Expected schema v11, got ${m1.currentVersion}`);
-  assert.equal(m2.applied.length, 0, 'Migration v11 must be idempotent');
-  assert.equal(getAppliedMigrations().length, 11);
+  assert.equal(m1.currentVersion, 12, `Expected schema v12, got ${m1.currentVersion}`);
+  assert.equal(m2.applied.length, 0, 'Migration v12 must be idempotent');
+  assert.equal(getAppliedMigrations().length, 12);
 
   for (const tbl of [
     'monte_carlo_simulations',
@@ -74,7 +74,7 @@ async function main() {
       .get(tbl) as { name?: string } | undefined;
     assert.equal(row?.name, tbl, `Missing table ${tbl}`);
   }
-  console.log('   PASS: Schema v11 idempotent and all 4 Stage 3 tables exist.');
+  console.log('   PASS: Schema v12 idempotent and all 4 Stage 3 tables exist.');
 
   console.log('2) Testing sport-specific model registry (no football params in other sports)...');
   const fbReg = getSupportedModelsForSport('football');
@@ -142,7 +142,7 @@ async function main() {
     { name: 'Bremen Eta', str: 0.85 },
     { name: 'Augsburg Theta', str: 0.78 },
   ];
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 160; i++) {
     const hIdx = i % fbTeams.length;
     let aIdx = Math.floor(rng() * fbTeams.length);
     if (aIdx === hIdx) aIdx = (hIdx + 1) % fbTeams.length;
@@ -182,7 +182,7 @@ async function main() {
     { name: 'Phoenix Sun', off: 113, def: 114 },
     { name: 'Chicago Wind', off: 108, def: 115 },
   ];
-  for (let i = 0; i < 90; i++) {
+  for (let i = 0; i < 140; i++) {
     const hIdx = i % bbTeams.length;
     let aIdx = (hIdx + 1 + (i % (bbTeams.length - 1))) % bbTeams.length;
     if (aIdx === hIdx) aIdx = (hIdx + 1) % bbTeams.length;
@@ -223,7 +223,7 @@ async function main() {
     { name: 'Player Big Server', skill: 0.38 },
     { name: 'Player Qualifier', skill: 0.25 },
   ];
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 140; i++) {
     const hIdx = i % tnPlayers.length;
     const aIdx = (hIdx + 1 + (i % (tnPlayers.length - 1))) % tnPlayers.length;
     const pH = tnPlayers[hIdx];
@@ -271,11 +271,11 @@ async function main() {
   const piModelBefore = bbBeforePi.models.find((m) => m.modelId === 'player_impact');
   assert.equal(piModelBefore?.available, false, 'player_impact must be unavailable without player rating rows');
 
-  // Verify feature extraction reads expected_goals correctly when present
+  // Verify feature extraction reads expected_goals correctly when present (observed <= asOfTime)
   db.prepare(`
-    INSERT INTO historical_team_statistics(id, match_id, team_side, team_name, expected_goals, source_type, provider_id)
-    VALUES ('xg-1', 'fb-m-0', 'home', 'Bayern Alpha', 2.4, 'imported', 'manual-csv-excel'),
-           ('xg-2', 'fb-m-7', 'home', 'Augsburg Theta', 0.9, 'imported', 'manual-csv-excel')
+    INSERT INTO historical_team_statistics(id, match_id, team_side, team_name, expected_goals, source_type, provider_id, observed_at, imported_at)
+    VALUES ('xg-1', 'fb-m-0', 'home', 'Bayern Alpha', 2.4, 'imported', 'manual-csv-excel', '2025-08-02T00:00:00.000Z', '2025-08-02T00:00:00.000Z'),
+           ('xg-2', 'fb-m-7', 'home', 'Augsburg Theta', 0.9, 'imported', 'manual-csv-excel', '2025-08-09T00:00:00.000Z', '2025-08-09T00:00:00.000Z')
   `).run();
   const fbAfterXg = evaluateSportSpecificModels({
     sportId: 'football',
@@ -459,16 +459,22 @@ async function main() {
 
   for (const t of [fbTourn, bbTourn, tnTourn]) {
     assert.equal(t.status, 'completed', `${t.sportId} tournament should complete`);
+    assert.equal(t.evaluationScheme, 'expanding_per_match_walk_forward');
+    assert.equal(t.walkForwardFolds, t.foldMetrics.length);
+    assert.ok(t.walkForwardFolds >= 2);
     assert.ok(t.candidates.some((c) => c.modelId === 'uniform_prior' && c.isBaseline));
     assert.ok(t.candidates.some((c) => c.modelId === 'home_bias_baseline' && c.isBaseline));
     assert.ok(t.bestModel && t.bestModel !== 'uniform_prior' && t.bestModel !== 'home_bias_baseline');
-    assert.equal(t.ensemble.promoted, t.ensemble.beatsBestSingleOnVal, 'Ensemble promoted flag must match validation beat check');
+    // Tournament report NEVER silently deploys to production
+    assert.equal(t.ensemble.promoted, false, 'Tournament evaluation must never auto-deploy production model');
+    assert.equal(t.ensemble.activeModelDeployed, false);
+    assert.equal(t.ensemble.promotionEligible, t.ensemble.beatsBestSingleOnVal);
     assert.equal(t.ensemble.weightsSource, 'validation_only_bma_brier_blend');
-    assert.ok(t.trainSize > 0 && t.valSize > 0 && t.holdoutSize > 0);
+    assert.ok(t.trainSize >= 40 && t.valSize >= 30 && t.holdoutSize >= 30);
     const wSum = Object.values(t.ensemble.weights).reduce((a, b) => a + b, 0);
     assert.ok(Math.abs(wSum - 1) <= 0.01, `Ensemble weights must sum to ~1, got ${wSum}`);
     console.log(
-      `   [${t.sportId}] n=${t.sampleSize} (${t.trainSize}/${t.valSize}/${t.holdoutSize}) best=${t.bestModel} ensValLL=${t.ensemble.valLogLoss} ensHoldLL=${t.ensemble.holdoutLogLoss} ensPromoted=${t.ensemble.promoted}`
+      `   [${t.sportId}] n=${t.sampleSize} (${t.trainSize}/${t.valSize}/${t.holdoutSize}) folds=${t.walkForwardFolds} ece=${t.eceMethod} best=${t.bestModel} ensValLL=${t.ensemble.valLogLoss} ensHoldLL=${t.ensemble.holdoutLogLoss} eligible=${t.ensemble.promotionEligible} deployed=${t.ensemble.activeModelDeployed}`
     );
   }
 

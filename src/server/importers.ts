@@ -585,13 +585,15 @@ export async function executeHistoricalImport(params: {
           }
           continue;
         }
+        const nowIso = new Date().toISOString();
+        const obsRaw = get('observed_at') || nowIso;
         const info = db
           .prepare(`
             INSERT OR IGNORE INTO historical_team_statistics(
               id, match_id, team_side, team_name, possession, shots, shots_on_target,
               expected_goals, corners, fouls, yellow_cards, red_cards, pass_accuracy,
-              source_type, provider_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'manual-csv-excel')
+              source_type, provider_id, observed_at, imported_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'manual-csv-excel', ?, ?)
           `)
           .run(
             randomUUID(),
@@ -606,7 +608,9 @@ export async function executeHistoricalImport(params: {
             parseOptionalInt(get('fouls')),
             parseOptionalInt(get('yellow_cards')),
             parseOptionalInt(get('red_cards')),
-            parseOptionalFloat(get('pass_accuracy'))
+            parseOptionalFloat(get('pass_accuracy')),
+            obsRaw,
+            nowIso
           );
         if (info.changes > 0) rowsImported++;
         else rowsSkipped++;
@@ -628,12 +632,15 @@ export async function executeHistoricalImport(params: {
         const absence = ['available', 'injured', 'suspended', 'doubtful', 'rested'].includes(absRaw)
           ? absRaw
           : null;
+        const nowIso = new Date().toISOString();
+        const obsRaw = get('observed_at') || nowIso;
         const info = db
           .prepare(`
             INSERT OR IGNORE INTO historical_player_statistics(
               id, match_id, team_side, team_name, player_name, player_name_norm, position,
-              minutes_played, goals_or_points, assists, rating, absence_status, source_type, provider_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'manual-csv-excel')
+              minutes_played, goals_or_points, assists, rating, absence_status, source_type, provider_id,
+              observed_at, imported_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'imported', 'manual-csv-excel', ?, ?)
           `)
           .run(
             randomUUID(),
@@ -647,7 +654,9 @@ export async function executeHistoricalImport(params: {
             parseOptionalFloat(get('goals_or_points')),
             parseOptionalFloat(get('assists')),
             parseOptionalFloat(get('rating')),
-            absence
+            absence,
+            obsRaw,
+            nowIso
           );
         if (info.changes > 0) rowsImported++;
         else rowsSkipped++;

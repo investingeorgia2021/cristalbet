@@ -57,9 +57,9 @@ async function main() {
   console.log('1) Testing Migration v10 idempotency, schema, and empty DB honesty...');
   const m1 = runMigrations();
   const m2 = runMigrations();
-  assert.equal(m1.currentVersion, 11, `Expected schema v11, got ${m1.currentVersion}`);
-  assert.equal(m2.applied.length, 0, 'Migration v11 must be idempotent');
-  assert.equal(getAppliedMigrations().length, 11);
+  assert.equal(m1.currentVersion, 12, `Expected schema v12, got ${m1.currentVersion}`);
+  assert.equal(m2.applied.length, 0, 'Migration v12 must be idempotent');
+  assert.equal(getAppliedMigrations().length, 12);
 
   for (const id of [
     'openliga-db',

@@ -1072,6 +1072,98 @@ const MIGRATIONS: MigrationSpec[] = [
       CREATE INDEX IF NOT EXISTS cal_eval_sport_idx ON calibration_evaluations(sport_id, market_type, created_at DESC);
     `,
   },
+  {
+    version: 12,
+    name: 'stage3_1_point_in_time_and_immutability_v1',
+    sql: `
+      -- Point-in-time observation/ingestion timestamps for injury & optional stats provenance
+      ALTER TABLE historical_matches ADD COLUMN injuries_observed_at TEXT;
+
+      ALTER TABLE historical_team_statistics ADD COLUMN observed_at TEXT;
+      ALTER TABLE historical_team_statistics ADD COLUMN imported_at TEXT;
+
+      ALTER TABLE historical_player_statistics ADD COLUMN observed_at TEXT;
+      ALTER TABLE historical_player_statistics ADD COLUMN imported_at TEXT;
+
+      -- Distinguish promotion eligibility from actual deployed active model
+      ALTER TABLE model_tournament_runs ADD COLUMN promotion_eligible INTEGER NOT NULL DEFAULT 0 CHECK(promotion_eligible IN (0, 1));
+      ALTER TABLE model_tournament_runs ADD COLUMN deployment_status TEXT NOT NULL DEFAULT 'not_deployed' CHECK(deployment_status IN ('not_deployed', 'shadow_candidate', 'deployed'));
+
+      -- Safe backfill of NULL provenance timestamps only (never alters scores or historical records)
+      UPDATE historical_matches
+      SET injuries_observed_at = COALESCE(observed_at, imported_at, created_at)
+      WHERE injuries_json IS NOT NULL AND injuries_observed_at IS NULL;
+
+      UPDATE historical_team_statistics
+      SET imported_at = created_at
+      WHERE imported_at IS NULL;
+
+      UPDATE historical_team_statistics
+      SET observed_at = COALESCE(updated_at, created_at)
+      WHERE observed_at IS NULL;
+
+      UPDATE historical_player_statistics
+      SET imported_at = created_at
+      WHERE imported_at IS NULL;
+
+      UPDATE historical_player_statistics
+      SET observed_at = created_at
+      WHERE observed_at IS NULL;
+
+      CREATE INDEX IF NOT EXISTS hist_matches_pit_idx ON historical_matches(sport_id, kickoff_at, observed_at);
+      CREATE INDEX IF NOT EXISTS hist_team_stats_pit_idx ON historical_team_statistics(match_id, observed_at);
+      CREATE INDEX IF NOT EXISTS hist_player_stats_pit_idx ON historical_player_statistics(match_id, observed_at);
+
+      -- Ensure ALL 4 Stage 3 tables have immutable UPDATE/DELETE SQL ABORT triggers
+      CREATE TRIGGER IF NOT EXISTS mc_sim_no_update
+      BEFORE UPDATE ON monte_carlo_simulations
+      BEGIN
+        SELECT RAISE(ABORT, 'monte_carlo_simulations are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS mc_sim_no_delete
+      BEFORE DELETE ON monte_carlo_simulations
+      BEGIN
+        SELECT RAISE(ABORT, 'monte_carlo_simulations are strictly immutable and cannot be deleted');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS feat_snap_no_update
+      BEFORE UPDATE ON feature_snapshots
+      BEGIN
+        SELECT RAISE(ABORT, 'feature_snapshots are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS feat_snap_no_delete
+      BEFORE DELETE ON feature_snapshots
+      BEGIN
+        SELECT RAISE(ABORT, 'feature_snapshots are strictly immutable and cannot be deleted');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS tourn_no_update
+      BEFORE UPDATE ON model_tournament_runs
+      BEGIN
+        SELECT RAISE(ABORT, 'model_tournament_runs are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS tourn_no_delete
+      BEFORE DELETE ON model_tournament_runs
+      BEGIN
+        SELECT RAISE(ABORT, 'model_tournament_runs are strictly immutable and cannot be deleted');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS cal_eval_no_update
+      BEFORE UPDATE ON calibration_evaluations
+      BEGIN
+        SELECT RAISE(ABORT, 'calibration_evaluations are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS cal_eval_no_delete
+      BEFORE DELETE ON calibration_evaluations
+      BEGIN
+        SELECT RAISE(ABORT, 'calibration_evaluations are strictly immutable and cannot be deleted');
+      END;
+    `,
+  },
 ];
 
 const DEFAULT_SPORTS: Array<[string, string]> = [

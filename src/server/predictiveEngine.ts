@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { db, normalizeName } from './db.ts';
-import { buildMatchFeatures, type MatchFeatureVector } from './featureEngine.ts';
+import { buildMatchFeatures, isAvailableAtAsOf, parseTimestampMs, type MatchFeatureVector } from './featureEngine.ts';
 import { normalCdf } from './sportModels.ts';
 
 export const SIMULATION_DISCLAIMER =
@@ -227,8 +227,12 @@ export function computePredictionUncertainty(params: {
   };
 }
 
-interface FinishedMatchRow {
+export interface FinishedMatchRow {
+  id?: string;
   kickoff_at: string;
+  observed_at?: string | null;
+  imported_at?: string | null;
+  created_at?: string | null;
   home_team_norm: string;
   away_team_norm: string;
   home_score: number;
@@ -239,10 +243,36 @@ interface FinishedMatchRow {
   round: string | null;
 }
 
-function loadPriorMatches(sportId: string, asOfIso: string): FinishedMatchRow[] {
-  return db
+export function sortMatchesChronologically<T extends FinishedMatchRow>(rows: T[]): T[] {
+  return [...rows].sort((a, b) => {
+    const da = parseTimestampMs(a.kickoff_at) ?? 0;
+    const dbMs = parseTimestampMs(b.kickoff_at) ?? 0;
+    if (da !== dbMs) return da - dbMs;
+    const idCmp = (a.id ?? '').localeCompare(b.id ?? '');
+    if (idCmp !== 0) return idCmp;
+    const hCmp = a.home_team_norm.localeCompare(b.home_team_norm);
+    if (hCmp !== 0) return hCmp;
+    return a.away_team_norm.localeCompare(b.away_team_norm);
+  });
+}
+
+function filterStrictPrior(rows: FinishedMatchRow[], asOfMs: number, checkAvailability = true): FinishedMatchRow[] {
+  const out = rows.filter((m) => {
+    const koMs = parseTimestampMs(m.kickoff_at);
+    if (koMs === null || koMs >= asOfMs) return false;
+    if (checkAvailability && (m.observed_at !== undefined || m.imported_at !== undefined || m.created_at !== undefined)) {
+      return isAvailableAtAsOf(m, asOfMs).available;
+    }
+    return true;
+  });
+  return sortMatchesChronologically(out);
+}
+
+function loadPriorMatches(sportId: string, asOfMs: number): FinishedMatchRow[] {
+  const rows = db
     .prepare(`
-      SELECT hm.kickoff_at, hm.home_team_norm, hm.away_team_norm,
+      SELECT hm.id, hm.kickoff_at, hm.observed_at, hm.imported_at, hm.created_at,
+             hm.home_team_norm, hm.away_team_norm,
              hm.home_score, hm.away_score, hm.ht_home_score, hm.ht_away_score,
              hm.league_name, hm.round
       FROM historical_matches hm
@@ -251,14 +281,14 @@ function loadPriorMatches(sportId: string, asOfIso: string): FinishedMatchRow[] 
         AND hm.source_type != 'demo'
         AND hm.home_score IS NOT NULL
         AND hm.away_score IS NOT NULL
-        AND hm.kickoff_at < ?
         AND NOT EXISTS (
           SELECT 1 FROM data_quarantine dq
           WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id
         )
-      ORDER BY hm.kickoff_at ASC
+      ORDER BY hm.kickoff_at ASC, hm.id ASC
     `)
-    .all(sportId, asOfIso) as unknown as FinishedMatchRow[];
+    .all(sportId) as unknown as FinishedMatchRow[];
+  return filterStrictPrior(rows, asOfMs, true);
 }
 
 function computeDynamicEloMap(matches: FinishedMatchRow[], sportId: string, surfaceFilter?: string) {
@@ -327,7 +357,11 @@ export function evaluateSportSpecificModels(params: {
       ? new Date(params.asOfTime).toISOString()
       : new Date().toISOString();
 
-  const matches = params.priorMatchesOverride ?? loadPriorMatches(sport, asOfIso);
+  const asOfMs = Date.parse(asOfIso);
+  // Even when priorMatchesOverride is passed, strictly re-enforce kickoff_at < asOfTime + availability cutoff + deterministic ordering
+  const matches = params.priorMatchesOverride
+    ? filterStrictPrior(params.priorMatchesOverride, asOfMs, true)
+    : loadPriorMatches(sport, asOfMs);
   const features = buildMatchFeatures({
     sportId: sport,
     homeTeam: params.homeTeam,

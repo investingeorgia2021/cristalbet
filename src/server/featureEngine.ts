@@ -42,7 +42,12 @@ export interface MatchFeatureVector {
   };
   provenance: {
     strictCutoffApplied: boolean;
+    availabilityCutoffApplied: boolean;
     excludedFutureMatches: number;
+    excludedLateIngestedMatches: number;
+    excludedLateIngestedStats: number;
+    excludedFutureInjuries: number;
+    injuryMatchMismatch: boolean;
     excludedDemoOrQuarantined: boolean;
     historyCountHome: number;
     historyCountAway: number;
@@ -58,6 +63,8 @@ interface HistRow {
   round: string | null;
   kickoff_at: string;
   observed_at: string | null;
+  imported_at: string | null;
+  created_at: string | null;
   home_team_norm: string;
   away_team_norm: string;
   home_score: number;
@@ -65,6 +72,53 @@ interface HistRow {
   injuries_json: string | null;
   source_type: string;
   provider_id: string | null;
+}
+
+/**
+ * Parse ISO-8601 or SQLite CURRENT_TIMESTAMP ('YYYY-MM-DD HH:MM:SS') strictly as UTC ms.
+ */
+export function parseTimestampMs(raw: string | null | undefined): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export interface AvailabilityInput {
+  observed_at?: string | null;
+  imported_at?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * Strict point-in-time availability gate.
+ * A record is ONLY usable at asOfMs if every present observation/ingestion timestamp is <= asOfMs.
+ * Falls back to created_at only when both observed_at and imported_at are missing.
+ */
+export function isAvailableAtAsOf(
+  row: AvailabilityInput,
+  asOfMs: number
+): { available: boolean; reason?: 'missing_timestamp' | 'late_observed' | 'late_imported' } {
+  const obsMs = parseTimestampMs(row.observed_at);
+  const impMs = parseTimestampMs(row.imported_at);
+  const crtMs = parseTimestampMs(row.created_at);
+
+  if (obsMs !== null && obsMs > asOfMs) {
+    return { available: false, reason: 'late_observed' };
+  }
+  if (impMs !== null && impMs > asOfMs) {
+    return { available: false, reason: 'late_imported' };
+  }
+  if (obsMs === null && impMs === null) {
+    if (crtMs === null) return { available: false, reason: 'missing_timestamp' };
+    if (crtMs > asOfMs) return { available: false, reason: 'late_imported' };
+  }
+  return { available: true };
 }
 
 function round3(v: number): number {
@@ -143,21 +197,12 @@ export function buildMatchFeatures(params: {
       : new Date().toISOString();
   const asOfMs = Date.parse(asOfIso);
 
-  // Count how many rows are excluded solely by the strict future cutoff (for leakage audit transparency)
-  const excludedFutureRow = db
+  // Fetch non-demo, non-quarantined finished matches and enforce strict UTC kickoff & availability cutoffs in TS
+  // (avoids SQLite space-vs-T lexicographical comparison bugs across ISO and CURRENT_TIMESTAMP strings)
+  const candidateRows = db
     .prepare(`
-      SELECT COUNT(*) AS n
-      FROM historical_matches hm
-      WHERE hm.sport_id = ?
-        AND hm.source_type != 'demo'
-        AND hm.kickoff_at >= ?
-        AND (hm.home_team_norm IN (?, ?) OR hm.away_team_norm IN (?, ?))
-    `)
-    .get(sport, asOfIso, homeNorm, awayNorm, homeNorm, awayNorm) as { n: number };
-
-  const allPrior = db
-    .prepare(`
-      SELECT hm.id, hm.sport_id, hm.league_name, hm.season, hm.round, hm.kickoff_at, hm.observed_at,
+      SELECT hm.id, hm.sport_id, hm.league_name, hm.season, hm.round, hm.kickoff_at,
+             hm.observed_at, hm.imported_at, hm.created_at,
              hm.home_team_norm, hm.away_team_norm, hm.home_score, hm.away_score,
              hm.injuries_json, hm.source_type, hm.provider_id
       FROM historical_matches hm
@@ -166,14 +211,41 @@ export function buildMatchFeatures(params: {
         AND hm.source_type != 'demo'
         AND hm.home_score IS NOT NULL
         AND hm.away_score IS NOT NULL
-        AND hm.kickoff_at < ?
         AND NOT EXISTS (
           SELECT 1 FROM data_quarantine dq
           WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id
         )
-      ORDER BY hm.kickoff_at DESC
+      ORDER BY hm.kickoff_at DESC, hm.id DESC
     `)
-    .all(sport, asOfIso) as unknown as HistRow[];
+    .all(sport) as unknown as HistRow[];
+
+  let excludedFutureMatches = 0;
+  let excludedLateIngestedMatches = 0;
+  const allPrior: HistRow[] = [];
+  for (const m of candidateRows) {
+    const koMs = parseTimestampMs(m.kickoff_at);
+    const involvesTarget =
+      m.home_team_norm === homeNorm ||
+      m.away_team_norm === homeNorm ||
+      m.home_team_norm === awayNorm ||
+      m.away_team_norm === awayNorm;
+    if (koMs === null || koMs >= asOfMs) {
+      if (involvesTarget) excludedFutureMatches++;
+      continue;
+    }
+    const avail = isAvailableAtAsOf(m, asOfMs);
+    if (!avail.available) {
+      excludedLateIngestedMatches++;
+      continue;
+    }
+    allPrior.push(m);
+  }
+  allPrior.sort((a, b) => {
+    const da = parseTimestampMs(a.kickoff_at) ?? 0;
+    const dbMs = parseTimestampMs(b.kickoff_at) ?? 0;
+    if (dbMs !== da) return dbMs - da;
+    return b.id.localeCompare(a.id);
+  });
 
   // Build strictly historical opponent win-rate strength map (computed ONLY from allPrior)
   const teamWins = new Map<string, { pts: number; n: number }>();
@@ -270,7 +342,9 @@ export function buildMatchFeatures(params: {
   const rlH = computeRestAndLoad(homeHistory);
   const rlA = computeRestAndLoad(awayHistory);
 
-  // Injuries impact strictly from target match record if present (never future matches)
+  // Injuries impact strictly from verified matching target match record observed <= asOfTime
+  let excludedFutureInjuries = 0;
+  let injuryMatchMismatch = false;
   let injuriesImpactHome: FeatureValue<number | null> = {
     value: null,
     available: false,
@@ -283,30 +357,121 @@ export function buildMatchFeatures(params: {
 
   if (params.matchId) {
     const target = db
-      .prepare('SELECT injuries_json, observed_at, updated_at, provider_id FROM historical_matches WHERE id = ?')
-      .get(params.matchId) as { injuries_json: string | null; observed_at: string | null; updated_at: string; provider_id: string | null } | undefined;
-    if (target?.injuries_json) {
-      try {
-        const parsed = JSON.parse(target.injuries_json) as { homeOut?: number; awayOut?: number; homeImpact?: number; awayImpact?: number };
-        const obs = target.observed_at || target.updated_at;
-        const src = target.provider_id || 'match_injuries_json';
-        if (typeof parsed.homeImpact === 'number' || typeof parsed.homeOut === 'number') {
-          injuriesImpactHome = {
-            value: typeof parsed.homeImpact === 'number' ? parsed.homeImpact : -0.04 * (parsed.homeOut ?? 0),
-            available: true,
-            observedAt: obs,
-            source: src,
-            sampleSize: 1,
-          };
+      .prepare(`
+        SELECT hm.id, hm.sport_id, hm.home_team_norm, hm.away_team_norm, hm.source_type,
+               hm.injuries_json, hm.injuries_observed_at, hm.observed_at, hm.imported_at,
+               hm.created_at, hm.updated_at, hm.provider_id
+        FROM historical_matches hm
+        WHERE hm.id = ?
+          AND hm.source_type != 'demo'
+          AND NOT EXISTS (
+            SELECT 1 FROM data_quarantine dq
+            WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id
+          )
+      `)
+      .get(params.matchId) as
+      | {
+          id: string;
+          sport_id: string;
+          home_team_norm: string;
+          away_team_norm: string;
+          source_type: string;
+          injuries_json: string | null;
+          injuries_observed_at: string | null;
+          observed_at: string | null;
+          imported_at: string | null;
+          created_at: string | null;
+          updated_at: string;
+          provider_id: string | null;
         }
-        if (typeof parsed.awayImpact === 'number' || typeof parsed.awayOut === 'number') {
-          injuriesImpactAway = {
-            value: typeof parsed.awayImpact === 'number' ? parsed.awayImpact : -0.04 * (parsed.awayOut ?? 0),
-            available: true,
-            observedAt: obs,
-            source: src,
-            sampleSize: 1,
+      | undefined;
+
+    const targetSport = target ? (target.sport_id.toLowerCase() === 'ice-hockey' ? 'hockey' : target.sport_id.toLowerCase()) : null;
+    if (!target || targetSport !== sport || target.home_team_norm !== homeNorm || target.away_team_norm !== awayNorm) {
+      injuryMatchMismatch = true;
+      const mismatchInfo: FeatureValue<number | null> = {
+        value: null,
+        available: false,
+        observedAt: null,
+        source: 'match_mismatch',
+        sampleSize: 0,
+        note: !target
+          ? 'Requested matchId was not found, is demo, or is quarantined.'
+          : 'Requested matchId does not match sport, homeTeam, and awayTeam.',
+      };
+      injuriesImpactHome = mismatchInfo;
+      injuriesImpactAway = { ...mismatchInfo };
+    } else if (target.injuries_json) {
+      try {
+        const parsed = JSON.parse(target.injuries_json) as {
+          homeOut?: number;
+          awayOut?: number;
+          homeImpact?: number;
+          awayImpact?: number;
+          observedAt?: string;
+        };
+        const candidates = [
+          parsed.observedAt,
+          target.injuries_observed_at,
+          target.imported_at,
+        ]
+          .map((t) => ({ raw: t ?? null, ms: parseTimestampMs(t) }))
+          .filter((x) => x.ms !== null) as Array<{ raw: string; ms: number }>;
+
+        // Fall back to row observed_at / created_at only when no explicit injury or ingestion timestamp exists
+        if (candidates.length === 0) {
+          const fallbackRaw = target.observed_at || target.created_at;
+          const fallbackMs = parseTimestampMs(fallbackRaw);
+          if (fallbackMs !== null && fallbackRaw) candidates.push({ raw: fallbackRaw, ms: fallbackMs });
+        }
+
+        if (candidates.length === 0) {
+          const missingTs: FeatureValue<number | null> = {
+            value: null,
+            available: false,
+            observedAt: null,
+            source: 'injury_timestamp_missing',
+            sampleSize: 0,
+            note: 'Injury report excluded because no valid observation timestamp is present.',
           };
+          injuriesImpactHome = missingTs;
+          injuriesImpactAway = { ...missingTs };
+        } else {
+          // Strict point-in-time: latest known observation/ingestion time must be <= asOfTime
+          const latest = candidates.reduce((a, b) => (b.ms > a.ms ? b : a));
+          if (latest.ms > asOfMs) {
+            excludedFutureInjuries++;
+            const futureExcl: FeatureValue<number | null> = {
+              value: null,
+              available: false,
+              observedAt: null,
+              source: 'future_injury_report_excluded',
+              sampleSize: 0,
+              note: `Injury report observed at ${latest.raw} is after asOfTime (${asOfIso}).`,
+            };
+            injuriesImpactHome = futureExcl;
+            injuriesImpactAway = { ...futureExcl };
+          } else {
+            const src = target.provider_id || 'match_injuries_json';
+            if (typeof parsed.homeImpact === 'number' || typeof parsed.homeOut === 'number') {
+              injuriesImpactHome = {
+                value: typeof parsed.homeImpact === 'number' ? parsed.homeImpact : -0.04 * (parsed.homeOut ?? 0),
+                available: true,
+                observedAt: latest.raw,
+                source: src,
+                sampleSize: 1,
+              };
+            }
+            if (typeof parsed.awayImpact === 'number' || typeof parsed.awayOut === 'number') {
+              injuriesImpactAway = {
+                value: typeof parsed.awayImpact === 'number' ? parsed.awayImpact : -0.04 * (parsed.awayOut ?? 0),
+                available: true,
+                observedAt: latest.raw,
+                source: src,
+                sampleSize: 1,
+              };
+            }
+          }
         }
       } catch {
         // leave unavailable
@@ -314,12 +479,14 @@ export function buildMatchFeatures(params: {
     }
   }
 
-  // Team tactical xG & player impact strictly from prior finished matches
+  // Team tactical xG & player impact strictly from prior finished matches AND available <= asOfTime
+  let excludedLateIngestedStats = 0;
   const queryAvgXg = (teamNorm: string): FeatureValue<number | null> => {
     try {
-      const row = db
+      const rows = db
         .prepare(`
-          SELECT AVG(ts.expected_goals) AS avg_xg, COUNT(*) AS n, MAX(hm.kickoff_at) AS latest
+          SELECT ts.expected_goals AS xg, ts.observed_at AS ts_obs, ts.imported_at AS ts_imp, ts.created_at AS ts_crt,
+                 hm.kickoff_at, hm.observed_at AS hm_obs, hm.imported_at AS hm_imp, hm.created_at AS hm_crt
           FROM historical_team_statistics ts
           JOIN historical_matches hm ON hm.id = ts.match_id
           WHERE hm.sport_id = ?
@@ -327,19 +494,46 @@ export function buildMatchFeatures(params: {
             AND hm.source_type != 'demo'
             AND ts.source_type != 'demo'
             AND ts.expected_goals IS NOT NULL
-            AND hm.kickoff_at < ?
             AND LOWER(TRIM(ts.team_name)) = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM data_quarantine dq
+              WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id
+            )
         `)
-        .get(sport, asOfIso, teamNorm) as { avg_xg: number | null; n: number; latest: string | null };
-      if (!row || row.n === 0 || row.avg_xg === null) {
+        .all(sport, teamNorm) as unknown as Array<{
+        xg: number;
+        ts_obs: string | null;
+        ts_imp: string | null;
+        ts_crt: string | null;
+        kickoff_at: string;
+        hm_obs: string | null;
+        hm_imp: string | null;
+        hm_crt: string | null;
+      }>;
+
+      const usable: Array<{ xg: number; obs: string }> = [];
+      for (const r of rows) {
+        const koMs = parseTimestampMs(r.kickoff_at);
+        if (koMs === null || koMs >= asOfMs) continue;
+        const hmAvail = isAvailableAtAsOf({ observed_at: r.hm_obs, imported_at: r.hm_imp, created_at: r.hm_crt }, asOfMs);
+        const tsAvail = isAvailableAtAsOf({ observed_at: r.ts_obs, imported_at: r.ts_imp, created_at: r.ts_crt }, asOfMs);
+        if (!hmAvail.available || !tsAvail.available) {
+          excludedLateIngestedStats++;
+          continue;
+        }
+        usable.push({ xg: r.xg, obs: r.ts_obs || r.ts_imp || r.ts_crt || r.kickoff_at });
+      }
+      if (usable.length === 0) {
         return { value: null, available: false, observedAt: null, source: 'historical_team_statistics:xg_missing', sampleSize: 0 };
       }
+      const avg = usable.reduce((s, r) => s + r.xg, 0) / usable.length;
+      const latest = usable.reduce((a, b) => ((parseTimestampMs(b.obs) ?? 0) > (parseTimestampMs(a.obs) ?? 0) ? b : a)).obs;
       return {
-        value: round3(row.avg_xg),
+        value: round3(avg),
         available: true,
-        observedAt: row.latest,
-        source: 'historical_team_statistics:xg',
-        sampleSize: row.n,
+        observedAt: latest,
+        source: 'historical_team_statistics:expected_goals',
+        sampleSize: usable.length,
       };
     } catch {
       return { value: null, available: false, observedAt: null, source: 'historical_team_statistics:unavailable', sampleSize: 0 };
@@ -348,9 +542,10 @@ export function buildMatchFeatures(params: {
 
   const queryPlayerImpact = (teamNorm: string): FeatureValue<number | null> => {
     try {
-      const row = db
+      const rows = db
         .prepare(`
-          SELECT AVG(ps.rating) AS avg_rating, COUNT(*) AS n, MAX(hm.kickoff_at) AS latest
+          SELECT ps.rating AS rating, ps.observed_at AS ps_obs, ps.imported_at AS ps_imp, ps.created_at AS ps_crt,
+                 hm.kickoff_at, hm.observed_at AS hm_obs, hm.imported_at AS hm_imp, hm.created_at AS hm_crt
           FROM historical_player_statistics ps
           JOIN historical_matches hm ON hm.id = ps.match_id
           WHERE hm.sport_id = ?
@@ -358,19 +553,46 @@ export function buildMatchFeatures(params: {
             AND hm.source_type != 'demo'
             AND ps.source_type != 'demo'
             AND ps.rating IS NOT NULL
-            AND hm.kickoff_at < ?
             AND LOWER(TRIM(ps.team_name)) = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM data_quarantine dq
+              WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id
+            )
         `)
-        .get(sport, asOfIso, teamNorm) as { avg_rating: number | null; n: number; latest: string | null };
-      if (!row || row.n === 0 || row.avg_rating === null) {
+        .all(sport, teamNorm) as unknown as Array<{
+        rating: number;
+        ps_obs: string | null;
+        ps_imp: string | null;
+        ps_crt: string | null;
+        kickoff_at: string;
+        hm_obs: string | null;
+        hm_imp: string | null;
+        hm_crt: string | null;
+      }>;
+
+      const usable: Array<{ rating: number; obs: string }> = [];
+      for (const r of rows) {
+        const koMs = parseTimestampMs(r.kickoff_at);
+        if (koMs === null || koMs >= asOfMs) continue;
+        const hmAvail = isAvailableAtAsOf({ observed_at: r.hm_obs, imported_at: r.hm_imp, created_at: r.hm_crt }, asOfMs);
+        const psAvail = isAvailableAtAsOf({ observed_at: r.ps_obs, imported_at: r.ps_imp, created_at: r.ps_crt }, asOfMs);
+        if (!hmAvail.available || !psAvail.available) {
+          excludedLateIngestedStats++;
+          continue;
+        }
+        usable.push({ rating: r.rating, obs: r.ps_obs || r.ps_imp || r.ps_crt || r.kickoff_at });
+      }
+      if (usable.length === 0) {
         return { value: null, available: false, observedAt: null, source: 'historical_player_statistics:missing', sampleSize: 0 };
       }
+      const avg = usable.reduce((s, r) => s + r.rating, 0) / usable.length;
+      const latest = usable.reduce((a, b) => ((parseTimestampMs(b.obs) ?? 0) > (parseTimestampMs(a.obs) ?? 0) ? b : a)).obs;
       return {
-        value: round3(row.avg_rating),
+        value: round3(avg),
         available: true,
-        observedAt: row.latest,
+        observedAt: latest,
         source: 'historical_player_statistics:rating',
-        sampleSize: row.n,
+        sampleSize: usable.length,
       };
     } catch {
       return { value: null, available: false, observedAt: null, source: 'historical_player_statistics:unavailable', sampleSize: 0 };
@@ -503,7 +725,12 @@ export function buildMatchFeatures(params: {
     features,
     provenance: {
       strictCutoffApplied: true,
-      excludedFutureMatches: excludedFutureRow?.n ?? 0,
+      availabilityCutoffApplied: true,
+      excludedFutureMatches,
+      excludedLateIngestedMatches,
+      excludedLateIngestedStats,
+      excludedFutureInjuries,
+      injuryMatchMismatch,
       excludedDemoOrQuarantined: true,
       historyCountHome: homeHistory.length,
       historyCountAway: awayHistory.length,

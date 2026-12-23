@@ -1906,12 +1906,27 @@ export function registerHistoricalApi(app: Express) {
       sendErr(res, 400, 'Invalid sportId format.');
       return;
     }
+    const parseOptMin = (v: unknown, def: number) => {
+      if (v === undefined) return def;
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(20, Math.min(5000, Math.floor(n))) : NaN;
+    };
+    const minTrainSize = parseOptMin(req.body?.minTrainSize, 40);
+    const minValSize = parseOptMin(req.body?.minValSize, 30);
+    const minHoldoutSize = parseOptMin(req.body?.minHoldoutSize, 30);
+    if (Number.isNaN(minTrainSize) || Number.isNaN(minValSize) || Number.isNaN(minHoldoutSize)) {
+      sendErr(res, 400, 'minTrainSize, minValSize, and minHoldoutSize must be finite integers >= 20.');
+      return;
+    }
     try {
       res.json(
         runModelTournament({
           sportId: sportRaw,
           marketType: req.body?.marketType ? safeText(String(req.body.marketType), 40) : undefined,
-          minSample: req.body?.minSample !== undefined ? Number(req.body.minSample) : 40,
+          minSample: req.body?.minSample !== undefined ? Number(req.body.minSample) : undefined,
+          minTrainSize,
+          minValSize,
+          minHoldoutSize,
           persist: true,
         })
       );
