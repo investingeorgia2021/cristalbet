@@ -6,6 +6,7 @@ import {
   dbPath,
   getAdminAuthStatus,
   hashPassword,
+  isAuthorizedAdmin,
   isValidIsoDate,
   issueSessionToken,
   normalizeName,
@@ -15,7 +16,36 @@ import {
 } from './db.ts';
 import { getAppliedMigrations } from './migrations.ts';
 import { upsertHistoricalMatch, upsertOddsWithSnapshot } from './providers.ts';
-import { runAllHealthChecks, runProviderSync, setProviderSchedule } from './scheduler.ts';
+import {
+  listSyncCheckpoints,
+  runAllHealthChecks,
+  runAutomatedPipelineCycle,
+  runProviderSync,
+  setProviderSchedule,
+} from './scheduler.ts';
+import { analyzeOddsIntelligence } from './oddsIntelligence.ts';
+import {
+  autoQuarantineLowQuality,
+  evaluateModelReadiness,
+  getDataIntelligenceDashboard,
+  getPredictionDataSnapshot,
+  listPredictionDataSnapshots,
+  listProviderErrorLogs,
+} from './pipelineIntelligence.ts';
+import { buildMatchFeatures } from './featureEngine.ts';
+import {
+  computePredictionUncertainty,
+  evaluateSportSpecificModels,
+  getSupportedModelsForSport,
+  listMonteCarloSimulations,
+  runMonteCarloSimulation,
+} from './predictiveEngine.ts';
+import {
+  evaluateFixtureMarketIntelligence,
+  evaluateStage3Calibration,
+  listModelTournaments,
+  runModelTournament,
+} from './tournamentEngine.ts';
 import {
   executeHistoricalImport,
   previewHistoricalImport,
@@ -64,8 +94,21 @@ import {
   getMonitoringSnapshot,
   getSourceReliabilityReport,
   listQuarantineItems,
+  recheckQuarantineItem,
+  resolveQuarantineItem,
   runQuarantineScan,
 } from './predictionEvalEngine.ts';
+import {
+  getBetSelectionDashboard,
+  getBetSelectionPerformance,
+  getRiskExposureConfig,
+  learnSportRankingWeights,
+  listBetSelectionRecords,
+  listSportRankingWeights,
+  scanAndSelectBets,
+  settleBetSelections,
+  updateRiskExposureConfig,
+} from './betSelectionEngine.ts';
 
 const VALID_TARGETS: ImportTargetType[] = [
   'historical_matches',
@@ -112,6 +155,10 @@ const backtestRateLimit = createHybridRateLimiter('backtest-run', 10, 60_000);
 const rollingRateLimit = createHybridRateLimiter('backtest-rolling', 12, 60_000);
 const riskRateLimit = createHybridRateLimiter('risk-analyze', 40, 60_000);
 const calibrationRateLimit = createHybridRateLimiter('calibration-eval', 12, 60_000);
+const betSelectionReadLimit = createHybridRateLimiter('bet-selection-read', 60, 60_000);
+const betSelectionScanLimit = createHybridRateLimiter('bet-selection-scan', 12, 60_000);
+const dataIntelReadLimit = createHybridRateLimiter('data-intel-read', 60, 60_000);
+const dataIntelWriteLimit = createHybridRateLimiter('data-intel-write', 10, 60_000);
 const smallJsonGuard = limitPayloadBytes(16_384);
 const mediumJsonGuard = limitPayloadBytes(131_072);
 
@@ -431,12 +478,12 @@ export function registerHistoricalApi(app: Express) {
     const rows = db
       .prepare(`
         SELECT hm.*,
-               (SELECT COALESCE(ho.closing_home, ho.current_home, ho.opening_home) FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 1 AND ho.market_type = '1X2' LIMIT 1) AS cb_home,
-               (SELECT COALESCE(ho.closing_draw, ho.current_draw, ho.opening_draw) FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 1 AND ho.market_type = '1X2' LIMIT 1) AS cb_draw,
-               (SELECT COALESCE(ho.closing_away, ho.current_away, ho.opening_away) FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 1 AND ho.market_type = '1X2' LIMIT 1) AS cb_away,
-               (SELECT COALESCE(ho.closing_home, ho.current_home, ho.opening_home) FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 0 AND ho.market_type = '1X2' LIMIT 1) AS bench_home,
-               (SELECT COALESCE(ho.closing_draw, ho.current_draw, ho.opening_draw) FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 0 AND ho.market_type = '1X2' LIMIT 1) AS bench_draw,
-               (SELECT COALESCE(ho.closing_away, ho.current_away, ho.opening_away) FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 0 AND ho.market_type = '1X2' LIMIT 1) AS bench_away,
+               (SELECT ho.closing_home FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 1 AND ho.market_type = '1X2' AND ho.closing_at IS NOT NULL AND ho.closing_draw IS NOT NULL LIMIT 1) AS cb_home,
+               (SELECT ho.closing_draw FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 1 AND ho.market_type = '1X2' AND ho.closing_at IS NOT NULL AND ho.closing_draw IS NOT NULL LIMIT 1) AS cb_draw,
+               (SELECT ho.closing_away FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 1 AND ho.market_type = '1X2' AND ho.closing_at IS NOT NULL AND ho.closing_draw IS NOT NULL LIMIT 1) AS cb_away,
+               (SELECT ho.closing_home FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 0 AND ho.market_type = '1X2' AND ho.closing_at IS NOT NULL AND ho.closing_draw IS NOT NULL LIMIT 1) AS bench_home,
+               (SELECT ho.closing_draw FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 0 AND ho.market_type = '1X2' AND ho.closing_at IS NOT NULL AND ho.closing_draw IS NOT NULL LIMIT 1) AS bench_draw,
+               (SELECT ho.closing_away FROM historical_odds ho WHERE ho.match_id = hm.id AND ho.is_crystalbet = 0 AND ho.market_type = '1X2' AND ho.closing_at IS NOT NULL AND ho.closing_draw IS NOT NULL LIMIT 1) AS bench_away,
                (SELECT COUNT(*) FROM odds_snapshots os WHERE os.match_id = hm.id) AS snapshot_count
         FROM historical_matches hm
         ${whereSql}
@@ -572,16 +619,45 @@ export function registerHistoricalApi(app: Express) {
       .all(...args) as Array<Record<string, unknown>>;
 
     const enriched = rows.map((r) => {
-      const refH = (r.closing_home ?? r.current_home ?? r.opening_home) as number | null;
-      const refD = (r.closing_draw ?? r.current_draw ?? r.opening_draw) as number | null;
-      const refA = (r.closing_away ?? r.current_away ?? r.opening_away) as number | null;
-      const openH = r.opening_home as number | null;
-      const calc = computeOddsImpliedAndMargin(refH, refD, refA);
+      const mType = String(r.market_type || '1X2');
+      const is3Way = mType === '1X2';
+      const hasClose =
+        Boolean(r.closing_at && isValidIsoDate(String(r.closing_at))) &&
+        typeof r.closing_home === 'number' && r.closing_home > 1 &&
+        typeof r.closing_away === 'number' && r.closing_away > 1 &&
+        (!is3Way || (typeof r.closing_draw === 'number' && r.closing_draw > 1));
+      const hasOpen =
+        Boolean(r.opening_at && isValidIsoDate(String(r.opening_at))) &&
+        typeof r.opening_home === 'number' && r.opening_home > 1 &&
+        typeof r.opening_away === 'number' && r.opening_away > 1 &&
+        (!is3Way || (typeof r.opening_draw === 'number' && r.opening_draw > 1));
+      const hasCurrent =
+        typeof r.current_home === 'number' && r.current_home > 1 &&
+        typeof r.current_away === 'number' && r.current_away > 1;
+      const oddsStatus = hasClose
+        ? 'verified_closing'
+        : hasOpen
+        ? 'opening_only'
+        : hasCurrent
+        ? 'current_only'
+        : 'incomplete';
+
+      const calc = hasClose
+        ? computeOddsImpliedAndMargin(
+            r.closing_home as number,
+            r.closing_draw as number | null,
+            r.closing_away as number,
+            mType
+          )
+        : { impliedHome: null, impliedDraw: null, impliedAway: null, fairHome: null, fairDraw: null, fairAway: null, marginPct: null };
       const driftHomePct =
-        openH && refH && openH > 1 ? Number((((refH - openH) / openH) * 100).toFixed(2)) : null;
+        hasClose && hasOpen && Date.parse(String(r.closing_at)) >= Date.parse(String(r.opening_at))
+          ? Number((((Number(r.closing_home) - Number(r.opening_home)) / Number(r.opening_home)) * 100).toFixed(2))
+          : null;
 
       return {
         ...r,
+        odds_status: oddsStatus,
         implied_home_pct: calc.impliedHome !== null ? Number((calc.impliedHome * 100).toFixed(2)) : null,
         implied_draw_pct: calc.impliedDraw !== null ? Number((calc.impliedDraw * 100).toFixed(2)) : null,
         implied_away_pct: calc.impliedAway !== null ? Number((calc.impliedAway * 100).toFixed(2)) : null,
@@ -1168,12 +1244,14 @@ export function registerHistoricalApi(app: Express) {
   });
 
   // ---------------- Hardening: Monitoring, Evaluation, Calibration, Risk, Drift & Quarantine ----------------
-  app.get('/api/historical/monitoring', (_req, res) => {
-    res.json(getMonitoringSnapshot());
+  app.get('/api/historical/monitoring', (req, res) => {
+    const isAdmin = isAuthorizedAdmin(req);
+    res.json(getMonitoringSnapshot({ includeSensitive: isAdmin }));
   });
 
-  app.get('/api/historical/sources/reliability', (_req, res) => {
-    res.json(getSourceReliabilityReport());
+  app.get('/api/historical/sources/reliability', (req, res) => {
+    const isAdmin = isAuthorizedAdmin(req);
+    res.json(getSourceReliabilityReport({ includeSensitive: isAdmin }));
   });
 
   app.get('/api/historical/predictions/evaluation', requireAdmin, (req, res) => {
@@ -1186,7 +1264,31 @@ export function registerHistoricalApi(app: Express) {
   app.get('/api/historical/calibration/active', (req, res) => {
     const sportId = (safeText(req.query.sport, 40) || 'football').toLowerCase();
     const marketType = safeText(req.query.market, 20) || '1X2';
-    res.json({ calibrator: getActiveCalibrator(sportId, marketType) });
+    const cal = getActiveCalibrator(sportId, marketType);
+    if (!cal) {
+      res.json({ status: 'unavailable', calibrator: null });
+      return;
+    }
+    // Redact internal raw knot/parameter weights on public endpoint
+    res.json({
+      status: 'active',
+      calibrator: {
+        id: cal.id,
+        sportId: cal.sportId,
+        marketType: cal.marketType,
+        method: cal.method,
+        calSampleSize: cal.calSampleSize,
+        valSampleSize: cal.valSampleSize,
+        holdoutSampleSize: cal.holdoutSampleSize,
+        rawValLogLoss: cal.rawValLogLoss,
+        calValLogLoss: cal.calValLogLoss,
+        rawHoldoutLogLoss: cal.rawHoldoutLogLoss,
+        calHoldoutLogLoss: cal.calHoldoutLogLoss,
+        rawHoldoutEce: cal.rawHoldoutEce,
+        calHoldoutEce: cal.calHoldoutEce,
+        createdAt: cal.createdAt,
+      },
+    });
   });
 
   app.post(
@@ -1208,6 +1310,10 @@ export function registerHistoricalApi(app: Express) {
         return;
       }
       const marketType = safeText(b.marketType, 20) || '1X2';
+      if (marketType !== '1X2' && marketType !== 'ML') {
+        sendErr(res, 400, 'marketType must be 1X2 or ML.');
+        return;
+      }
       const parsePoints = (raw: unknown): CalibrationPoint[] | null => {
         if (!Array.isArray(raw) || raw.length > 5000) return null;
         const out: CalibrationPoint[] = [];
@@ -1219,17 +1325,23 @@ export function registerHistoricalApi(app: Express) {
         }
         return out;
       };
-      const calibrationSlice = parsePoints(b.calibrationSlice);
+      const calibrationTrainSlice = parsePoints(b.calibrationTrainSlice);
+      const validationSlice = parsePoints(b.validationSlice);
       const holdoutSlice = parsePoints(b.holdoutSlice);
-      if (!calibrationSlice || !holdoutSlice) {
-        sendErr(res, 400, 'calibrationSlice and holdoutSlice must be arrays of { prob: (0,1), outcome: 0|1 } (max 5000).');
+      if (!calibrationTrainSlice || !validationSlice || !holdoutSlice) {
+        sendErr(
+          res,
+          400,
+          'calibrationTrainSlice, validationSlice, and holdoutSlice must be arrays of { prob: (0,1), outcome: 0|1 } (max 5000 each).'
+        );
         return;
       }
       res.json(
         evaluateAndCompareCalibrators({
           sportId,
           marketType,
-          calibrationSlice,
+          calibrationTrainSlice,
+          validationSlice,
           holdoutSlice,
           persistBest: Boolean(b.persistBest),
         })
@@ -1239,59 +1351,87 @@ export function registerHistoricalApi(app: Express) {
 
   app.post('/api/historical/risk/analyze', riskRateLimit, smallJsonGuard, (req, res) => {
     const b = req.body ?? {};
+    if (typeof b !== 'object' || Array.isArray(b)) {
+      sendErr(res, 400, 'Request body must be a JSON object.');
+      return;
+    }
     const probability = Number(b.probability);
     const odds = Number(b.odds);
-    if (!Number.isFinite(probability) || probability <= 0 || probability >= 1) {
-      sendErr(res, 400, 'probability must be strictly between 0 and 1.');
+    const kellyMultiplier = b.kellyMultiplier !== undefined ? Number(b.kellyMultiplier) : undefined;
+    const maxExposureCapPct = b.maxExposureCapPct !== undefined ? Number(b.maxExposureCapPct) : undefined;
+    const bankrollUnits = b.bankrollUnits !== undefined ? Number(b.bankrollUnits) : undefined;
+    const commissionPct = b.commissionPct !== undefined ? Number(b.commissionPct) : undefined;
+
+    let risk;
+    try {
+      risk = computeRiskAnalytics({
+        probability,
+        odds,
+        kellyMultiplier,
+        maxExposureCapPct,
+        bankrollUnits,
+        commissionPct,
+      });
+    } catch (err) {
+      if (err instanceof RangeError) {
+        sendErr(res, 400, err.message);
+        return;
+      }
+      sendErr(res, 400, 'Invalid risk analysis parameters.');
       return;
     }
-    if (!Number.isFinite(odds) || odds <= 1.01 || odds > 1000) {
-      sendErr(res, 400, 'odds must be a decimal value greater than 1.01.');
-      return;
-    }
-    const kellyMultiplier = b.kellyMultiplier !== undefined ? Number(b.kellyMultiplier) : 0.25;
-    const maxExposureCapPct = b.maxExposureCapPct !== undefined ? Number(b.maxExposureCapPct) : 5;
-    const bankrollUnits = b.bankrollUnits !== undefined ? Number(b.bankrollUnits) : 100;
-    const commissionPct = b.commissionPct !== undefined ? Number(b.commissionPct) : 0;
-    if (!Number.isFinite(kellyMultiplier) || !Number.isFinite(maxExposureCapPct) || !Number.isFinite(bankrollUnits) || !Number.isFinite(commissionPct)) {
-      sendErr(res, 400, 'Numeric risk parameters must be finite.');
-      return;
-    }
-    const risk = computeRiskAnalytics({
-      probability,
-      odds,
-      kellyMultiplier,
-      maxExposureCapPct,
-      bankrollUnits,
-      commissionPct,
-    });
+
     const includeDecision = b.sampleSize !== undefined && b.minTeamMatches !== undefined;
-    const decision = includeDecision
-      ? evaluateRecommendationDecision({
-          sampleSize: Math.max(0, Number(b.sampleSize) || 0),
-          minTeamMatches: Math.max(0, Number(b.minTeamMatches) || 0),
-          modelAgreementPct: Number(b.modelAgreementPct ?? 60),
-          dataQualityScore: Number(b.dataQualityScore ?? 60),
-          calibrationEce: b.calibrationEce !== undefined && b.calibrationEce !== null ? Number(b.calibrationEce) : null,
-          marketMarginPct: b.marketMarginPct !== undefined && b.marketMarginPct !== null ? Number(b.marketMarginPct) : null,
-          oddsVerified: Boolean(b.oddsVerified),
-          bayesianCredibleWidthPct: Number(b.bayesianCredibleWidthPct ?? 20),
-          expectedValuePct: risk.expectedValuePct,
-          liquidityScore: b.liquidityScore !== undefined && b.liquidityScore !== null ? Number(b.liquidityScore) : null,
-        })
-      : null;
+    let decision = null;
+    if (includeDecision) {
+      const sampleSize = Number(b.sampleSize);
+      const minTeamMatches = Number(b.minTeamMatches);
+      if (!Number.isFinite(sampleSize) || sampleSize < 0 || !Number.isFinite(minTeamMatches) || minTeamMatches < 0) {
+        sendErr(res, 400, 'sampleSize and minTeamMatches must be non-negative finite numbers.');
+        return;
+      }
+      decision = evaluateRecommendationDecision({
+        sampleSize,
+        minTeamMatches,
+        modelAgreementPct: Number(b.modelAgreementPct ?? 60),
+        dataQualityScore: Number(b.dataQualityScore ?? 60),
+        calibrationEce: b.calibrationEce !== undefined && b.calibrationEce !== null ? Number(b.calibrationEce) : null,
+        marketMarginPct: b.marketMarginPct !== undefined && b.marketMarginPct !== null ? Number(b.marketMarginPct) : null,
+        oddsVerified: Boolean(b.oddsVerified),
+        bayesianCredibleWidthPct: Number(b.bayesianCredibleWidthPct ?? 20),
+        expectedValuePct: risk.expectedValuePct,
+        liquidityScore: b.liquidityScore !== undefined && b.liquidityScore !== null ? Number(b.liquidityScore) : null,
+      });
+    }
 
     res.json({ risk, decision });
   });
 
   app.get('/api/historical/models/drift', (req, res) => {
+    const isAdmin = isAuthorizedAdmin(req);
     const sportId = safeText(req.query.sport, 40) || undefined;
     const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 25));
     const events = sportId && sportId !== 'all'
-      ? db.prepare('SELECT * FROM model_drift_events WHERE sport_id = ? ORDER BY detected_at DESC LIMIT ?').all(sportId, limit)
-      : db.prepare('SELECT * FROM model_drift_events ORDER BY detected_at DESC LIMIT ?').all(limit);
+      ? db
+          .prepare(
+            'SELECT id, sport_id, model_version_tag, status, baseline_log_loss, recent_log_loss, delta_log_loss, baseline_brier, recent_brier, psi_score, sample_size, detected_at FROM model_drift_events WHERE sport_id = ? ORDER BY detected_at DESC LIMIT ?'
+          )
+          .all(sportId, limit)
+      : db
+          .prepare(
+            'SELECT id, sport_id, model_version_tag, status, baseline_log_loss, recent_log_loss, delta_log_loss, baseline_brier, recent_brier, psi_score, sample_size, detected_at FROM model_drift_events ORDER BY detected_at DESC LIMIT ?'
+          )
+          .all(limit);
+    const rl = getRateLimiterStatus();
     res.json({
-      rateLimiter: getRateLimiterStatus(),
+      rateLimiter: isAdmin
+        ? rl
+        : {
+            mode: rl.mode,
+            configured: rl.configured,
+            healthy: rl.healthy,
+            distributed: rl.distributed,
+          },
       events,
     });
   });
@@ -1303,5 +1443,514 @@ export function registerHistoricalApi(app: Express) {
 
   app.post('/api/historical/quarantine/scan', requireAdmin, smallJsonGuard, (_req, res) => {
     res.json(runQuarantineScan());
+  });
+
+  app.post('/api/historical/quarantine/:id/resolve', requireAdmin, smallJsonGuard, (req, res) => {
+    const id = safeText(req.params.id, 80);
+    const note = safeText(req.body?.note, 240) || undefined;
+    const result = resolveQuarantineItem(id, note);
+    if (!result) {
+      sendErr(res, 404, 'Quarantine item not found.');
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/historical/quarantine/:id/recheck', requireAdmin, smallJsonGuard, (req, res) => {
+    const id = safeText(req.params.id, 80);
+    const result = recheckQuarantineItem(id);
+    if (!result.found) {
+      sendErr(res, 404, 'Quarantine item not found.');
+      return;
+    }
+    res.json(result);
+  });
+
+  // ---------------- Bet Selection & Intelligence Engine ----------------
+  app.get('/api/bet-selection/dashboard', betSelectionReadLimit, (req, res) => {
+    const sportId = safeText(req.query.sport, 40) || undefined;
+    const marketType = safeText(req.query.market, 40) || undefined;
+    res.json(getBetSelectionDashboard({ sportId, marketType }));
+  });
+
+  app.get('/api/bet-selection/records', betSelectionReadLimit, (req, res) => {
+    const runId = safeText(req.query.runId, 80) || undefined;
+    const decisionRaw = safeText(req.query.decision, 20).toUpperCase();
+    const decision = decisionRaw === 'VALUE' || decisionRaw === 'WATCHLIST' || decisionRaw === 'NO BET' ? decisionRaw : 'ALL';
+    const sportId = safeText(req.query.sport, 40) || undefined;
+    const marketType = safeText(req.query.market, 40) || undefined;
+    const dateIso = safeText(req.query.date, 20) || undefined;
+    const settledOnly = req.query.settled === 'true' || req.query.settled === '1';
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 200));
+    res.json({
+      records: listBetSelectionRecords({ runId, decision, sportId, marketType, dateIso, settledOnly, limit }),
+    });
+  });
+
+  app.get('/api/bet-selection/performance', betSelectionReadLimit, (req, res) => {
+    const sportId = safeText(req.query.sport, 40) || undefined;
+    const marketType = safeText(req.query.market, 40) || undefined;
+    res.json(getBetSelectionPerformance({ sportId, marketType }));
+  });
+
+  app.get('/api/bet-selection/ranking-weights', betSelectionReadLimit, (_req, res) => {
+    res.json({ weights: listSportRankingWeights() });
+  });
+
+  app.get('/api/bet-selection/risk-config', betSelectionReadLimit, (_req, res) => {
+    res.json({ config: getRiskExposureConfig() });
+  });
+
+  app.post('/api/bet-selection/scan', requireAdmin, betSelectionScanLimit, smallJsonGuard, (req, res) => {
+    const b = req.body ?? {};
+    const sportRaw = safeText(b.sportId, 40) || 'all';
+    if (sportRaw !== 'all' && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    try {
+      const result = scanAndSelectBets({
+        sportId: sportRaw,
+        includeFinishedReplay: Boolean(b.includeFinishedReplay),
+      });
+      res.json(result);
+    } catch {
+      logSecurityEvent({
+        eventType: 'api_error',
+        endpoint: '/api/bet-selection/scan',
+        method: 'POST',
+        statusCode: 500,
+        ip: req.ip || 'unknown',
+        detail: 'scan_execution_error',
+      });
+      sendErr(res, 500, 'Bet selection scan failed.');
+    }
+  });
+
+  app.post('/api/bet-selection/settle', requireAdmin, betSelectionScanLimit, smallJsonGuard, (req, res) => {
+    const comm = req.body?.commissionPct !== undefined ? Number(req.body.commissionPct) : 0;
+    try {
+      const result = settleBetSelections({ commissionPct: comm });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof RangeError) {
+        sendErr(res, 400, err.message);
+        return;
+      }
+      sendErr(res, 500, 'Bet selection settlement failed.');
+    }
+  });
+
+  app.post('/api/bet-selection/ranking-weights/learn', requireAdmin, betSelectionScanLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    if (!SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    try {
+      const result = learnSportRankingWeights({ sportId: sportRaw, persist: true });
+      res.json(result);
+    } catch {
+      sendErr(res, 500, 'Failed to learn sport ranking weights.');
+    }
+  });
+
+  app.put('/api/bet-selection/risk-config', requireAdmin, smallJsonGuard, (req, res) => {
+    const b = req.body ?? {};
+    const patch: Record<string, number> = {};
+    const numericKeys = [
+      'kellyMultiplier',
+      'maxSelectionCapPct',
+      'perMatchCapPct',
+      'perMarketCapPct',
+      'maxCorrelatedExposurePct',
+      'dailyExposureCapPct',
+      'minEdgePct',
+      'minSampleSize',
+      'minTeamMatches',
+      'minDataQuality',
+      'maxOddsAgeHours',
+      'minModelAgreementPct',
+    ];
+    for (const k of numericKeys) {
+      if (b[k] !== undefined) {
+        const v = Number(b[k]);
+        if (!Number.isFinite(v)) {
+          sendErr(res, 400, `${k} must be a finite number.`);
+          return;
+        }
+        patch[k] = v;
+      }
+    }
+    try {
+      const updated = updateRiskExposureConfig(patch);
+      res.json({ config: updated });
+    } catch (err) {
+      if (err instanceof RangeError) {
+        sendErr(res, 400, err.message);
+        return;
+      }
+      sendErr(res, 400, 'Invalid risk exposure configuration.');
+    }
+  });
+
+  // ---------------- Stage 2: Data Intelligence & Automated Pipeline ----------------
+  app.get('/api/data-intel/dashboard', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    try {
+      res.json(getDataIntelligenceDashboard({ sportId: sportRaw && sportRaw !== 'all' ? sportRaw : undefined }));
+    } catch {
+      sendErr(res, 500, 'Failed to build data intelligence dashboard.');
+    }
+  });
+
+  app.get('/api/data-intel/odds-intelligence', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    const matchId = req.query.matchId ? safeText(String(req.query.matchId), 80) : undefined;
+    const maxAgeRaw = req.query.maxOddsAgeHours !== undefined ? Number(req.query.maxOddsAgeHours) : 48;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    if (!Number.isFinite(maxAgeRaw) || maxAgeRaw < 1 || maxAgeRaw > 720) {
+      sendErr(res, 400, 'maxOddsAgeHours must be between 1 and 720.');
+      return;
+    }
+    try {
+      res.json(
+        analyzeOddsIntelligence({
+          sportId: sportRaw && sportRaw !== 'all' ? sportRaw : undefined,
+          matchId: matchId || undefined,
+          maxOddsAgeHours: maxAgeRaw,
+        })
+      );
+    } catch {
+      sendErr(res, 500, 'Failed to compute odds intelligence report.');
+    }
+  });
+
+  app.get('/api/data-intel/readiness', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    const marketRaw = req.query.marketType ? safeText(String(req.query.marketType), 40) : undefined;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    try {
+      res.json({
+        generatedAt: new Date().toISOString(),
+        items: evaluateModelReadiness({
+          sportId: sportRaw && sportRaw !== 'all' ? sportRaw : undefined,
+          marketType: marketRaw || undefined,
+        }),
+      });
+    } catch {
+      sendErr(res, 500, 'Failed to evaluate model data readiness.');
+    }
+  });
+
+  app.get('/api/data-intel/snapshots', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    const matchId = req.query.matchId ? safeText(String(req.query.matchId), 80) : undefined;
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
+    try {
+      res.json({
+        snapshots: listPredictionDataSnapshots({
+          sportId: sportRaw && sportRaw !== 'all' ? sportRaw : undefined,
+          matchId: matchId || undefined,
+          limit,
+        }),
+      });
+    } catch {
+      sendErr(res, 500, 'Failed to load prediction data snapshots.');
+    }
+  });
+
+  app.get('/api/data-intel/snapshots/:id', dataIntelReadLimit, (req, res) => {
+    const id = safeText(String(req.params.id), 100);
+    if (!id) {
+      sendErr(res, 400, 'Invalid snapshot id.');
+      return;
+    }
+    const snap = getPredictionDataSnapshot(id);
+    if (!snap) {
+      sendErr(res, 404, 'Prediction data snapshot not found.');
+      return;
+    }
+    res.json({ snapshot: snap });
+  });
+
+  app.get('/api/data-intel/checkpoints', dataIntelReadLimit, (_req, res) => {
+    try {
+      res.json({ checkpoints: listSyncCheckpoints() });
+    } catch {
+      sendErr(res, 500, 'Failed to load sync checkpoints.');
+    }
+  });
+
+  app.get('/api/data-intel/errors', requireAdmin, dataIntelReadLimit, (req, res) => {
+    const providerId = req.query.providerId ? safeText(String(req.query.providerId), 60) : undefined;
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
+    try {
+      res.json({ errors: listProviderErrorLogs({ providerId: providerId || undefined, limit }) });
+    } catch {
+      sendErr(res, 500, 'Failed to load provider error history.');
+    }
+  });
+
+  app.post('/api/data-intel/quarantine/auto', requireAdmin, dataIntelWriteLimit, smallJsonGuard, (req, res) => {
+    const maxAgeRaw = req.body?.maxOddsAgeHours !== undefined ? Number(req.body.maxOddsAgeHours) : 72;
+    if (!Number.isFinite(maxAgeRaw) || maxAgeRaw < 1 || maxAgeRaw > 720) {
+      sendErr(res, 400, 'maxOddsAgeHours must be between 1 and 720.');
+      return;
+    }
+    try {
+      res.json(autoQuarantineLowQuality({ maxOddsAgeHours: maxAgeRaw }));
+    } catch {
+      sendErr(res, 500, 'Automatic quarantine scan failed.');
+    }
+  });
+
+  app.post('/api/data-intel/pipeline/run', requireAdmin, dataIntelWriteLimit, smallJsonGuard, async (req, res) => {
+    try {
+      const result = await runAutomatedPipelineCycle({
+        forceSync: Boolean(req.body?.forceSync),
+        skipRemoteSync: Boolean(req.body?.skipRemoteSync),
+      });
+      res.json(result);
+    } catch {
+      sendErr(res, 500, 'Automated pipeline cycle failed.');
+    }
+  });
+
+  // ---------------- Stage 3: Advanced Predictive Intelligence & Simulation Engine ----------------
+  app.get('/api/stage3/models', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    if (sportRaw && sportRaw !== 'all') {
+      res.json({ sportId: sportRaw, models: getSupportedModelsForSport(sportRaw) });
+      return;
+    }
+    res.json({
+      sports: {
+        football: getSupportedModelsForSport('football'),
+        basketball: getSupportedModelsForSport('basketball'),
+        tennis: getSupportedModelsForSport('tennis'),
+        hockey: getSupportedModelsForSport('hockey'),
+      },
+    });
+  });
+
+  app.post('/api/stage3/features', dataIntelReadLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    const homeTeam = safeText(req.body?.homeTeam, 100);
+    const awayTeam = safeText(req.body?.awayTeam, 100);
+    const asOfTime = req.body?.asOfTime ? safeText(String(req.body.asOfTime), 40) : undefined;
+    if (!SPORT_SLUG_RE.test(sportRaw) || !homeTeam || !awayTeam) {
+      sendErr(res, 400, 'Valid sportId, homeTeam, and awayTeam are required.');
+      return;
+    }
+    try {
+      res.json(
+        buildMatchFeatures({
+          sportId: sportRaw,
+          homeTeam,
+          awayTeam,
+          asOfTime,
+          matchId: req.body?.matchId ? safeText(String(req.body.matchId), 80) : null,
+          leagueName: req.body?.leagueName ? safeText(String(req.body.leagueName), 120) : null,
+          round: req.body?.round ? safeText(String(req.body.round), 80) : null,
+          persistSnapshot: Boolean(req.body?.persistSnapshot),
+        })
+      );
+    } catch {
+      sendErr(res, 500, 'Feature extraction failed.');
+    }
+  });
+
+  app.post('/api/stage3/simulate', dataIntelWriteLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    const homeTeam = safeText(req.body?.homeTeam, 100);
+    const awayTeam = safeText(req.body?.awayTeam, 100);
+    const countRaw = req.body?.simulationCount !== undefined ? Number(req.body.simulationCount) : 5000;
+    const seedRaw = req.body?.randomSeed !== undefined ? Number(req.body.randomSeed) : 20260301;
+    if (!SPORT_SLUG_RE.test(sportRaw) || !homeTeam || !awayTeam) {
+      sendErr(res, 400, 'Valid sportId, homeTeam, and awayTeam are required.');
+      return;
+    }
+    if (!Number.isFinite(countRaw) || countRaw < 200 || countRaw > 100_000) {
+      sendErr(res, 400, 'simulationCount must be between 200 and 100000.');
+      return;
+    }
+    if (!Number.isFinite(seedRaw)) {
+      sendErr(res, 400, 'randomSeed must be a finite integer.');
+      return;
+    }
+    try {
+      res.json(
+        runMonteCarloSimulation({
+          sportId: sportRaw,
+          homeTeam,
+          awayTeam,
+          matchId: req.body?.matchId ? safeText(String(req.body.matchId), 80) : null,
+          simulationCount: Math.floor(countRaw),
+          randomSeed: Math.floor(seedRaw),
+          bestOfSets: req.body?.bestOfSets === 5 ? 5 : 3,
+          asOfTime: req.body?.asOfTime ? safeText(String(req.body.asOfTime), 40) : undefined,
+          persist: req.body?.persist !== false,
+        })
+      );
+    } catch {
+      sendErr(res, 500, 'Monte Carlo simulation failed.');
+    }
+  });
+
+  app.get('/api/stage3/simulations', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 20;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, Math.floor(limitRaw))) : 20;
+    try {
+      res.json({ simulations: listMonteCarloSimulations({ sportId: sportRaw && sportRaw !== 'all' ? sportRaw : undefined, limit }) });
+    } catch {
+      sendErr(res, 500, 'Failed to load Monte Carlo simulation history.');
+    }
+  });
+
+  app.post('/api/stage3/uncertainty', dataIntelReadLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    const homeTeam = safeText(req.body?.homeTeam, 100);
+    const awayTeam = safeText(req.body?.awayTeam, 100);
+    if (!SPORT_SLUG_RE.test(sportRaw) || !homeTeam || !awayTeam) {
+      sendErr(res, 400, 'Valid sportId, homeTeam, and awayTeam are required.');
+      return;
+    }
+    try {
+      const out = evaluateSportSpecificModels({ sportId: sportRaw, homeTeam, awayTeam });
+      const active = out.models.filter((m) => m.available && m.modelId !== 'first_half_model');
+      const avgH = active.reduce((s, m) => s + m.probabilities.home, 0) / Math.max(1, active.length);
+      const avgD = active.reduce((s, m) => s + m.probabilities.draw, 0) / Math.max(1, active.length);
+      const avgA = active.reduce((s, m) => s + m.probabilities.away, 0) / Math.max(1, active.length);
+      const dq = runDataQualityAudit({ saveReport: false });
+      const uncertainty = computePredictionUncertainty({
+        models: active,
+        ensembleProbs: { home: avgH, draw: avgD, away: avgA },
+        sportSampleSize: out.sampleSize,
+        minTeamMatches: out.minTeamMatches,
+        dataQualityScore: dq.overallScore,
+        missingFeatureCount: out.features.provenance.missingFeatureCount,
+        isThreeWay: out.isThreeWay,
+      });
+      res.json({ sportId: out.sportId, models: out.models, parameters: out.parameters, uncertainty });
+    } catch {
+      sendErr(res, 500, 'Uncertainty evaluation failed.');
+    }
+  });
+
+  app.post('/api/stage3/market-intelligence', dataIntelReadLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    const homeTeam = safeText(req.body?.homeTeam, 100);
+    const awayTeam = safeText(req.body?.awayTeam, 100);
+    if (!SPORT_SLUG_RE.test(sportRaw) || !homeTeam || !awayTeam) {
+      sendErr(res, 400, 'Valid sportId, homeTeam, and awayTeam are required.');
+      return;
+    }
+    try {
+      res.json(
+        evaluateFixtureMarketIntelligence({
+          sportId: sportRaw,
+          homeTeam,
+          awayTeam,
+          matchId: req.body?.matchId ? safeText(String(req.body.matchId), 80) : null,
+        })
+      );
+    } catch {
+      sendErr(res, 500, 'Market intelligence evaluation failed.');
+    }
+  });
+
+  app.get('/api/stage3/tournaments', dataIntelReadLimit, (req, res) => {
+    const sportRaw = req.query.sportId ? safeText(String(req.query.sportId), 40) : undefined;
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 15;
+    if (sportRaw && !SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(50, Math.floor(limitRaw))) : 15;
+    try {
+      res.json({ tournaments: listModelTournaments({ sportId: sportRaw && sportRaw !== 'all' ? sportRaw : undefined, limit }) });
+    } catch {
+      sendErr(res, 500, 'Failed to load model tournament history.');
+    }
+  });
+
+  app.post('/api/stage3/tournament/run', requireAdmin, dataIntelWriteLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    if (!SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    try {
+      res.json(
+        runModelTournament({
+          sportId: sportRaw,
+          marketType: req.body?.marketType ? safeText(String(req.body.marketType), 40) : undefined,
+          minSample: req.body?.minSample !== undefined ? Number(req.body.minSample) : 40,
+          persist: true,
+        })
+      );
+    } catch {
+      sendErr(res, 500, 'Model tournament run failed.');
+    }
+  });
+
+  app.post('/api/stage3/calibration/evaluate', requireAdmin, dataIntelWriteLimit, smallJsonGuard, (req, res) => {
+    const sportRaw = safeText(req.body?.sportId, 40) || 'football';
+    if (!SPORT_SLUG_RE.test(sportRaw)) {
+      sendErr(res, 400, 'Invalid sportId format.');
+      return;
+    }
+    try {
+      // Load real settled prediction_tracking points strictly for this sport (never synthetic data)
+      const rows = db
+        .prepare(`
+          SELECT probabilities_json, actual_outcome
+          FROM prediction_tracking
+          WHERE sport_id = ? AND settled_at IS NOT NULL AND actual_outcome IS NOT NULL
+          ORDER BY predicted_at ASC
+        `)
+        .all(sportRaw) as Array<{ probabilities_json: string; actual_outcome: string }>;
+      const pts: CalibrationPoint[] = [];
+      for (const r of rows) {
+        try {
+          const p = JSON.parse(r.probabilities_json) as { home?: number };
+          const h = typeof p.home === 'number' ? (p.home > 1 ? p.home / 100 : p.home) : NaN;
+          if (Number.isFinite(h) && h > 0 && h < 1) {
+            pts.push({ prob: h, outcome: r.actual_outcome === 'home' ? 1 : 0 });
+          }
+        } catch {
+          // skip malformed
+        }
+      }
+      res.json(evaluateStage3Calibration({ sportId: sportRaw, subgroupPoints: pts, persist: true }));
+    } catch {
+      sendErr(res, 500, 'Stage 3 calibration evaluation failed.');
+    }
   });
 }

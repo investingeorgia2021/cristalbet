@@ -14,6 +14,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Target,
   Users,
 } from 'lucide-react';
 import type { Language } from '../../types';
@@ -40,8 +41,14 @@ import {
   MonitoringSection,
   PredictionTrackingSection,
 } from './GovernanceViews';
+import { BetSelectionSection } from './BetSelectionViews';
+import { DataIntelligenceSection } from './DataIntelligenceViews';
+import { Stage3IntelligenceSection } from './Stage3IntelligenceViews';
 
 type EngineSection =
+  | 'bet-selection'
+  | 'data-intelligence'
+  | 'stage3-engine'
   | 'overview'
   | 'sources'
   | 'crystalbet'
@@ -63,24 +70,27 @@ interface AdminStatus {
 }
 
 const SECTIONS: Array<{ id: EngineSection; label: string; icon: typeof Database }> = [
-  { id: 'overview', label: '1. Historical Data Center', icon: Database },
-  { id: 'sources', label: '2. Data Sources & API Status', icon: Server },
-  { id: 'crystalbet', label: '3. Crystalbet Odds History', icon: ShieldCheck },
-  { id: 'explorer', label: '4. Historical Match Explorer', icon: Search },
-  { id: 'odds-movement', label: '5. Odds Movement Analytics', icon: LineChart },
-  { id: 'teams-players', label: '6. Team & Player Analytics', icon: Users },
-  { id: 'ai-analysis', label: '7. AI Analysis', icon: Brain },
-  { id: 'models', label: '8. Prediction Models', icon: Cpu },
-  { id: 'backtesting', label: '9. Backtesting & Performance', icon: BarChart2 },
-  { id: 'import-center', label: '10. Data Import Center', icon: FileSpreadsheet },
-  { id: 'data-quality', label: '11. Data Quality & Audit', icon: ShieldCheck },
-  { id: 'governance', label: '12. Sport Models & Versions', icon: Cpu },
-  { id: 'tracking', label: '13. Prediction Tracking', icon: Activity },
-  { id: 'monitoring', label: '14. Live Monitoring', icon: ShieldCheck },
+  { id: 'bet-selection', label: '0. Bet Selection Engine', icon: Target },
+  { id: 'data-intelligence', label: '1. Data Intelligence & Pipeline', icon: Activity },
+  { id: 'stage3-engine', label: '2. Predictive & Simulation Engine', icon: Cpu },
+  { id: 'overview', label: '3. Historical Data Center', icon: Database },
+  { id: 'sources', label: '4. Data Sources & API Status', icon: Server },
+  { id: 'crystalbet', label: '5. Crystalbet Odds History', icon: ShieldCheck },
+  { id: 'explorer', label: '6. Historical Match Explorer', icon: Search },
+  { id: 'odds-movement', label: '7. Odds Movement Analytics', icon: LineChart },
+  { id: 'teams-players', label: '8. Team & Player Analytics', icon: Users },
+  { id: 'ai-analysis', label: '9. AI Analysis', icon: Brain },
+  { id: 'models', label: '10. Prediction Models', icon: Cpu },
+  { id: 'backtesting', label: '11. Backtesting & Performance', icon: BarChart2 },
+  { id: 'import-center', label: '12. Data Import Center', icon: FileSpreadsheet },
+  { id: 'data-quality', label: '13. Data Quality & Audit', icon: ShieldCheck },
+  { id: 'governance', label: '14. Sport Models & Versions', icon: Cpu },
+  { id: 'tracking', label: '15. Prediction Tracking', icon: Activity },
+  { id: 'monitoring', label: '16. Live Monitoring', icon: ShieldCheck },
 ];
 
 export function HistoricalShell({ language }: { language: Language }) {
-  const [section, setSection] = useState<EngineSection>('overview');
+  const [section, setSection] = useState<EngineSection>('bet-selection');
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [matches, setMatches] = useState<HistMatchRow[]>([]);
@@ -295,6 +305,15 @@ export function HistoricalShell({ language }: { language: Language }) {
         </aside>
 
         <div className="min-w-0">
+          {section === 'bet-selection' && (
+            <BetSelectionSection adminToken={adminToken} onNotify={notify} />
+          )}
+          {section === 'data-intelligence' && (
+            <DataIntelligenceSection adminToken={adminToken} onNotify={notify} />
+          )}
+          {section === 'stage3-engine' && (
+            <Stage3IntelligenceSection adminToken={adminToken} onNotify={notify} />
+          )}
           {section === 'overview' && (
             <OverviewSection
               overview={overview}
@@ -354,7 +373,7 @@ export function HistoricalShell({ language }: { language: Language }) {
           {section === 'tracking' && (
             <PredictionTrackingSection adminToken={adminToken} onNotify={notify} />
           )}
-          {section === 'monitoring' && <MonitoringSection />}
+          {section === 'monitoring' && <MonitoringSection adminToken={adminToken} />}
         </div>
       </div>
     </div>

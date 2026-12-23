@@ -74,6 +74,7 @@ function loadSportMatches(sportId: string, leagueName?: string): FinishedMatch[]
     'home_score IS NOT NULL',
     'away_score IS NOT NULL',
     'sport_id = ?',
+    "NOT EXISTS (SELECT 1 FROM data_quarantine dq WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = historical_matches.id)",
   ];
   const args: string[] = [sportId === 'ice-hockey' ? 'hockey' : sportId];
   if (leagueName && leagueName !== 'all') {
@@ -1291,6 +1292,8 @@ export function computeCrystalbetClvSummary(sportId = 'all') {
     'ho.opening_away IS NOT NULL AND ho.opening_away > 1',
     'ho.closing_home IS NOT NULL AND ho.closing_home > 1',
     'ho.closing_away IS NOT NULL AND ho.closing_away > 1',
+    "NOT EXISTS (SELECT 1 FROM data_quarantine dq WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id)",
+    "NOT EXISTS (SELECT 1 FROM data_quarantine dq WHERE dq.status = 'quarantined' AND dq.entity_type = 'odds' AND dq.entity_id = ho.id)",
   ];
   const args: string[] = [];
   if (sportId !== 'all') {
@@ -1375,6 +1378,7 @@ export function computeCrystalbetClvSummary(sportId = 'all') {
 
   return {
     status: cb.marketRows + bm.marketRows > 0 ? ('ok' as const) : ('insufficient_data' as const),
+    oddsProvenance: 'verified_prematch_opening_and_closing_only' as const,
     sampleCount: cb.marketRows + bm.marketRows,
     legCount: cb.all.length + bm.all.length,
     excludedIncompleteCount,

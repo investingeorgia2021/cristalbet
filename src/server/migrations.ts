@@ -676,6 +676,402 @@ const MIGRATIONS: MigrationSpec[] = [
       CREATE INDEX IF NOT EXISTS drift_sport_time_idx ON model_drift_events(sport_id, detected_at);
     `,
   },
+  {
+    version: 8,
+    name: 'audit_fixes_calibrator_val_and_redis_events',
+    sql: `
+      ALTER TABLE probability_calibrators ADD COLUMN val_sample_size INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE probability_calibrators ADD COLUMN raw_val_log_loss REAL;
+      ALTER TABLE probability_calibrators ADD COLUMN cal_val_log_loss REAL;
+      ALTER TABLE probability_calibrators ADD COLUMN raw_val_brier REAL;
+      ALTER TABLE probability_calibrators ADD COLUMN cal_val_brier REAL;
+      ALTER TABLE probability_calibrators ADD COLUMN raw_val_ece REAL;
+      ALTER TABLE probability_calibrators ADD COLUMN cal_val_ece REAL;
+
+      CREATE TABLE api_security_events_v8 (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL CHECK(event_type IN ('rate_limit', 'auth_failure', 'api_error', 'validation_error', 'redis_timeout', 'redis_auth_failure')),
+        endpoint TEXT NOT NULL,
+        method TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        ip_hash TEXT NOT NULL,
+        detail TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT INTO api_security_events_v8(id, event_type, endpoint, method, status_code, ip_hash, detail, created_at)
+      SELECT id, event_type, endpoint, method, status_code, ip_hash, detail, created_at FROM api_security_events;
+      DROP TABLE api_security_events;
+      ALTER TABLE api_security_events_v8 RENAME TO api_security_events;
+      CREATE INDEX IF NOT EXISTS sec_events_type_time_idx ON api_security_events(event_type, created_at);
+    `,
+  },
+  {
+    version: 9,
+    name: 'bet_selection_intelligence_engine_v1',
+    sql: `
+      CREATE TABLE IF NOT EXISTS bet_selection_runs (
+        id TEXT PRIMARY KEY,
+        scope_sport TEXT NOT NULL DEFAULT 'all',
+        matches_scanned INTEGER NOT NULL DEFAULT 0,
+        markets_evaluated INTEGER NOT NULL DEFAULT 0,
+        value_count INTEGER NOT NULL DEFAULT 0,
+        watchlist_count INTEGER NOT NULL DEFAULT 0,
+        no_bet_count INTEGER NOT NULL DEFAULT 0,
+        excluded_quarantined INTEGER NOT NULL DEFAULT 0,
+        excluded_stale_or_incomplete INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS bs_runs_time_idx ON bet_selection_runs(created_at);
+
+      CREATE TABLE IF NOT EXISTS bet_selection_records (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES bet_selection_runs(id),
+        match_id TEXT NOT NULL REFERENCES historical_matches(id),
+        odds_row_id TEXT,
+        sport_id TEXT NOT NULL,
+        league_name TEXT,
+        home_team TEXT NOT NULL,
+        away_team TEXT NOT NULL,
+        kickoff_at TEXT NOT NULL,
+        market_type TEXT NOT NULL,
+        selection_key TEXT NOT NULL,
+        line REAL,
+        bookmaker_id TEXT,
+        is_crystalbet INTEGER NOT NULL DEFAULT 0,
+        odds_decimal REAL,
+        odds_phase TEXT,
+        odds_status TEXT NOT NULL,
+        odds_captured_at TEXT,
+        implied_prob REAL,
+        fair_prob REAL,
+        market_margin_pct REAL,
+        raw_model_prob REAL,
+        calibrated_model_prob REAL,
+        calibration_status TEXT NOT NULL,
+        model_agreement_pct REAL,
+        uncertainty_width_pct REAL,
+        data_quality_score REAL,
+        sport_sample_size INTEGER NOT NULL DEFAULT 0,
+        min_team_matches INTEGER NOT NULL DEFAULT 0,
+        ev_pct REAL,
+        uncertainty_adjusted_ev_pct REAL,
+        clv_pct REAL,
+        market_movement_pct REAL,
+        decision TEXT NOT NULL CHECK(decision IN ('VALUE', 'WATCHLIST', 'NO BET')),
+        ranking_score REAL NOT NULL DEFAULT 0,
+        ranking_weights_source TEXT NOT NULL DEFAULT 'conservative_default_insufficient_history',
+        recommended_stake_pct REAL NOT NULL DEFAULT 0,
+        correlation_group TEXT NOT NULL,
+        risk_json TEXT NOT NULL DEFAULT '{}',
+        explanation_json TEXT NOT NULL DEFAULT '{}',
+        reasons_json TEXT NOT NULL DEFAULT '[]',
+        model_version_tag TEXT,
+        is_historical_replay INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        -- Settlement fields (written strictly once when match finishes)
+        actual_outcome TEXT CHECK(actual_outcome IS NULL OR actual_outcome IN ('win', 'loss', 'push', 'void', 'half_win', 'half_loss')),
+        actual_score TEXT,
+        profit_units REAL,
+        brier_error REAL,
+        log_loss_error REAL,
+        closing_clv_pct REAL,
+        settled_at TEXT,
+        UNIQUE(run_id, match_id, market_type, selection_key, line, bookmaker_id)
+      );
+      CREATE INDEX IF NOT EXISTS bs_rec_match_idx ON bet_selection_records(match_id, market_type);
+      CREATE INDEX IF NOT EXISTS bs_rec_decision_idx ON bet_selection_records(decision, ranking_score DESC);
+      CREATE INDEX IF NOT EXISTS bs_rec_sport_idx ON bet_selection_records(sport_id, settled_at);
+      CREATE INDEX IF NOT EXISTS bs_rec_kickoff_idx ON bet_selection_records(kickoff_at);
+
+      -- Permanent audit trail: bad predictions or losses may NEVER be deleted
+      CREATE TRIGGER IF NOT EXISTS bs_records_no_delete
+      BEFORE DELETE ON bet_selection_records
+      BEGIN
+        SELECT RAISE(ABORT, 'bet_selection_records are immutable and cannot be deleted');
+      END;
+
+      -- Pre-match prediction, odds, classification & ranking columns are permanently locked;
+      -- only a single complete transition from unsettled -> settled is permitted
+      CREATE TRIGGER IF NOT EXISTS bs_records_immutable_update
+      BEFORE UPDATE ON bet_selection_records
+      BEGIN
+        SELECT CASE
+          WHEN OLD.settled_at IS NOT NULL THEN
+            RAISE(ABORT, 'Settled bet_selection_records cannot be modified')
+          WHEN NEW.id != OLD.id
+            OR NEW.run_id != OLD.run_id
+            OR NEW.match_id != OLD.match_id
+            OR NEW.sport_id != OLD.sport_id
+            OR NEW.kickoff_at != OLD.kickoff_at
+            OR NEW.market_type != OLD.market_type
+            OR NEW.selection_key != OLD.selection_key
+            OR COALESCE(NEW.line, -999999) != COALESCE(OLD.line, -999999)
+            OR COALESCE(NEW.bookmaker_id, '') != COALESCE(OLD.bookmaker_id, '')
+            OR COALESCE(NEW.odds_decimal, -1) != COALESCE(OLD.odds_decimal, -1)
+            OR COALESCE(NEW.odds_status, '') != COALESCE(OLD.odds_status, '')
+            OR COALESCE(NEW.raw_model_prob, -1) != COALESCE(OLD.raw_model_prob, -1)
+            OR COALESCE(NEW.calibrated_model_prob, -1) != COALESCE(OLD.calibrated_model_prob, -1)
+            OR COALESCE(NEW.calibration_status, '') != COALESCE(OLD.calibration_status, '')
+            OR COALESCE(NEW.ev_pct, -9999) != COALESCE(OLD.ev_pct, -9999)
+            OR COALESCE(NEW.uncertainty_adjusted_ev_pct, -9999) != COALESCE(OLD.uncertainty_adjusted_ev_pct, -9999)
+            OR NEW.decision != OLD.decision
+            OR NEW.ranking_score != OLD.ranking_score
+            OR NEW.recommended_stake_pct != OLD.recommended_stake_pct
+            OR NEW.explanation_json != OLD.explanation_json
+            OR NEW.reasons_json != OLD.reasons_json
+            OR NEW.created_at != OLD.created_at
+          THEN
+            RAISE(ABORT, 'Pre-match fields of bet_selection_records are strictly immutable')
+          WHEN NEW.settled_at IS NOT NULL AND (NEW.actual_outcome IS NULL OR NEW.profit_units IS NULL) THEN
+            RAISE(ABORT, 'Settlement requires actual_outcome and profit_units')
+          WHEN NEW.settled_at IS NULL AND (NEW.actual_outcome IS NOT NULL OR NEW.profit_units IS NOT NULL OR NEW.brier_error IS NOT NULL OR NEW.log_loss_error IS NOT NULL) THEN
+            RAISE(ABORT, 'Partial settlement without settled_at is forbidden')
+        END;
+      END;
+
+      CREATE TABLE IF NOT EXISTS sport_ranking_weights (
+        id TEXT PRIMARY KEY,
+        sport_id TEXT NOT NULL,
+        weights_json TEXT NOT NULL,
+        source_method TEXT NOT NULL,
+        train_size INTEGER NOT NULL DEFAULT 0,
+        validation_size INTEGER NOT NULL DEFAULT 0,
+        holdout_size INTEGER NOT NULL DEFAULT 0,
+        val_objective_score REAL,
+        holdout_objective_score REAL,
+        holdout_roi_pct REAL,
+        holdout_brier REAL,
+        holdout_log_loss REAL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        notes TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS srw_sport_active_idx ON sport_ranking_weights(sport_id, is_active, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS risk_exposure_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        kelly_multiplier REAL NOT NULL DEFAULT 0.25,
+        max_selection_cap_pct REAL NOT NULL DEFAULT 3.0,
+        per_match_cap_pct REAL NOT NULL DEFAULT 4.0,
+        per_market_cap_pct REAL NOT NULL DEFAULT 8.0,
+        max_correlated_exposure_pct REAL NOT NULL DEFAULT 4.5,
+        daily_exposure_cap_pct REAL NOT NULL DEFAULT 12.0,
+        min_edge_pct REAL NOT NULL DEFAULT 2.5,
+        min_sample_size INTEGER NOT NULL DEFAULT 40,
+        min_team_matches INTEGER NOT NULL DEFAULT 6,
+        min_data_quality REAL NOT NULL DEFAULT 55.0,
+        max_odds_age_hours REAL NOT NULL DEFAULT 24.0,
+        min_model_agreement_pct REAL NOT NULL DEFAULT 62.0,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT OR IGNORE INTO risk_exposure_config(id) VALUES (1);
+    `,
+  },
+  {
+    version: 10,
+    name: 'stage2_data_intelligence_pipeline_v1',
+    sql: `
+      -- Extended provenance & verification columns on historical_matches
+      ALTER TABLE historical_matches ADD COLUMN observed_at TEXT;
+      ALTER TABLE historical_matches ADD COLUMN imported_at TEXT;
+      ALTER TABLE historical_matches ADD COLUMN event_time TEXT;
+      ALTER TABLE historical_matches ADD COLUMN provenance TEXT NOT NULL DEFAULT 'imported';
+      ALTER TABLE historical_matches ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified';
+
+      -- Extended provenance & verification columns on historical_odds
+      ALTER TABLE historical_odds ADD COLUMN external_id TEXT;
+      ALTER TABLE historical_odds ADD COLUMN observed_at TEXT;
+      ALTER TABLE historical_odds ADD COLUMN imported_at TEXT;
+      ALTER TABLE historical_odds ADD COLUMN event_time TEXT;
+      ALTER TABLE historical_odds ADD COLUMN provenance TEXT NOT NULL DEFAULT 'imported';
+      ALTER TABLE historical_odds ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified';
+
+      -- Backfill deterministic timestamps from existing immutable columns
+      UPDATE historical_matches SET event_time = kickoff_at WHERE event_time IS NULL;
+      UPDATE historical_matches SET imported_at = created_at WHERE imported_at IS NULL;
+      UPDATE historical_matches SET observed_at = updated_at WHERE observed_at IS NULL;
+      UPDATE historical_matches SET provenance = source_type WHERE provenance = 'imported' AND source_type != 'imported';
+      UPDATE historical_matches SET verification_status = CASE
+        WHEN source_type = 'provider' THEN 'verified_provider'
+        WHEN source_type = 'imported' THEN 'verified_import'
+        WHEN source_type = 'demo' THEN 'demo'
+        ELSE 'manual_unverified'
+      END WHERE verification_status = 'unverified';
+
+      UPDATE historical_odds SET imported_at = created_at WHERE imported_at IS NULL;
+      UPDATE historical_odds SET observed_at = COALESCE(closing_at, opening_at, updated_at) WHERE observed_at IS NULL;
+      UPDATE historical_odds SET provenance = source_type WHERE provenance = 'imported' AND source_type != 'imported';
+      UPDATE historical_odds SET verification_status = CASE
+        WHEN source_type = 'provider' THEN 'verified_provider'
+        WHEN source_type = 'imported' THEN 'verified_import'
+        WHEN source_type = 'demo' THEN 'demo'
+        ELSE 'manual_unverified'
+      END WHERE verification_status = 'unverified';
+
+      -- Synchronization checkpoints & concurrency leases
+      CREATE TABLE IF NOT EXISTS sync_checkpoints (
+        provider_id TEXT NOT NULL REFERENCES data_providers(id),
+        scope_key TEXT NOT NULL DEFAULT 'default',
+        cursor_value TEXT,
+        last_event_time TEXT,
+        last_attempt_at TEXT,
+        last_success_at TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
+        lock_owner TEXT,
+        lock_expires_at TEXT,
+        last_status TEXT NOT NULL DEFAULT 'idle',
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(provider_id, scope_key)
+      );
+
+      -- Structured provider error audit history (sensitive internals redacted on public routes)
+      CREATE TABLE IF NOT EXISTS provider_error_logs (
+        id TEXT PRIMARY KEY,
+        provider_id TEXT NOT NULL REFERENCES data_providers(id),
+        operation TEXT NOT NULL,
+        error_kind TEXT NOT NULL CHECK(error_kind IN ('timeout', 'rate_limit', 'auth_failure', 'http_error', 'network_error', 'validation_error', 'unconfigured', 'locked', 'unknown')),
+        http_status INTEGER,
+        message TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS prov_err_time_idx ON provider_error_logs(provider_id, created_at DESC);
+
+      -- Permanently immutable Prediction Data Snapshots
+      CREATE TABLE IF NOT EXISTS prediction_data_snapshots (
+        id TEXT PRIMARY KEY,
+        match_id TEXT,
+        sport_id TEXT NOT NULL,
+        home_team TEXT NOT NULL,
+        away_team TEXT NOT NULL,
+        market_type TEXT NOT NULL,
+        model_version_tag TEXT,
+        calibration_version_id TEXT,
+        calibration_status TEXT NOT NULL,
+        data_snapshot_json TEXT NOT NULL,
+        odds_snapshot_json TEXT NOT NULL,
+        feature_values_json TEXT NOT NULL,
+        probability_outputs_json TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL,
+        predicted_at TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS pred_snap_match_idx ON prediction_data_snapshots(match_id, predicted_at DESC);
+      CREATE INDEX IF NOT EXISTS pred_snap_sport_idx ON prediction_data_snapshots(sport_id, predicted_at DESC);
+
+      CREATE TRIGGER IF NOT EXISTS pred_snap_no_update
+      BEFORE UPDATE ON prediction_data_snapshots
+      BEGIN
+        SELECT RAISE(ABORT, 'prediction_data_snapshots are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS pred_snap_no_delete
+      BEFORE DELETE ON prediction_data_snapshots
+      BEGIN
+        SELECT RAISE(ABORT, 'prediction_data_snapshots are strictly immutable and cannot be deleted');
+      END;
+    `,
+  },
+  {
+    version: 11,
+    name: 'stage3_predictive_simulation_engine_v1',
+    sql: `
+      -- Immutable Monte Carlo Simulation Runs (reproducible by seed + count + input snapshot)
+      CREATE TABLE IF NOT EXISTS monte_carlo_simulations (
+        id TEXT PRIMARY KEY,
+        match_id TEXT,
+        sport_id TEXT NOT NULL,
+        home_team TEXT NOT NULL,
+        away_team TEXT NOT NULL,
+        simulation_count INTEGER NOT NULL CHECK(simulation_count >= 100 AND simulation_count <= 200000),
+        random_seed INTEGER NOT NULL,
+        model_version TEXT NOT NULL,
+        input_snapshot_json TEXT NOT NULL,
+        distribution_json TEXT NOT NULL,
+        uncertainty_json TEXT NOT NULL,
+        convergence_json TEXT NOT NULL,
+        disclaimer TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS mc_sim_sport_idx ON monte_carlo_simulations(sport_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS mc_sim_match_idx ON monte_carlo_simulations(match_id, created_at DESC);
+
+      CREATE TRIGGER IF NOT EXISTS mc_sim_no_update
+      BEFORE UPDATE ON monte_carlo_simulations
+      BEGIN
+        SELECT RAISE(ABORT, 'monte_carlo_simulations are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS mc_sim_no_delete
+      BEFORE DELETE ON monte_carlo_simulations
+      BEGIN
+        SELECT RAISE(ABORT, 'monte_carlo_simulations are strictly immutable and cannot be deleted');
+      END;
+
+      -- Leakage-free Feature Engineering Snapshots (strict as_of_time cutoff + provenance)
+      CREATE TABLE IF NOT EXISTS feature_snapshots (
+        id TEXT PRIMARY KEY,
+        match_id TEXT,
+        sport_id TEXT NOT NULL,
+        home_team TEXT NOT NULL,
+        away_team TEXT NOT NULL,
+        as_of_time TEXT NOT NULL,
+        features_json TEXT NOT NULL,
+        provenance_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS feat_snap_sport_idx ON feature_snapshots(sport_id, as_of_time DESC);
+
+      -- Immutable Model Tournament Runs (walk-forward + holdout + significance + overfitting guard)
+      CREATE TABLE IF NOT EXISTS model_tournament_runs (
+        id TEXT PRIMARY KEY,
+        sport_id TEXT NOT NULL,
+        market_type TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('completed', 'insufficient_data')),
+        sample_size INTEGER NOT NULL,
+        train_size INTEGER NOT NULL,
+        val_size INTEGER NOT NULL,
+        holdout_size INTEGER NOT NULL,
+        candidates_json TEXT NOT NULL,
+        best_model TEXT,
+        ensemble_json TEXT NOT NULL,
+        ensemble_promoted INTEGER NOT NULL DEFAULT 0 CHECK(ensemble_promoted IN (0, 1)),
+        ensemble_reason TEXT NOT NULL,
+        holdout_summary_json TEXT NOT NULL,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS tourn_sport_idx ON model_tournament_runs(sport_id, market_type, created_at DESC);
+
+      CREATE TRIGGER IF NOT EXISTS tourn_no_update
+      BEFORE UPDATE ON model_tournament_runs
+      BEGIN
+        SELECT RAISE(ABORT, 'model_tournament_runs are strictly immutable and cannot be modified');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS tourn_no_delete
+      BEFORE DELETE ON model_tournament_runs
+      BEGIN
+        SELECT RAISE(ABORT, 'model_tournament_runs are strictly immutable and cannot be deleted');
+      END;
+
+      -- Stage 3 Calibration Evaluation History (Platt, Isotonic, Beta, Hierarchical + Reliability Diagram + Drift)
+      CREATE TABLE IF NOT EXISTS calibration_evaluations (
+        id TEXT PRIMARY KEY,
+        sport_id TEXT NOT NULL,
+        market_type TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('evaluated', 'insufficient_data')),
+        sample_size INTEGER NOT NULL,
+        selected_method TEXT,
+        methods_json TEXT NOT NULL,
+        reliability_diagram_json TEXT NOT NULL,
+        drift_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS cal_eval_sport_idx ON calibration_evaluations(sport_id, market_type, created_at DESC);
+    `,
+  },
 ];
 
 const DEFAULT_SPORTS: Array<[string, string]> = [
@@ -831,6 +1227,34 @@ const DEFAULT_PROVIDERS: Array<{
     tier: 'manual_import',
     notes:
       'First-class validated CSV and Excel (.xlsx) ingestion with column mapping, duplicate detection, and full audit trail for matches, stats, bookmaker odds, and Crystalbet odds.',
+  },
+  {
+    id: 'balldontlie-basketball',
+    name: 'BALLDONTLIE (Official Basketball API v1)',
+    category: 'matches',
+    sports: ['basketball'],
+    requiresKey: 1,
+    envVar: 'BALLDONTLIE_API_KEY',
+    docsUrl: 'https://docs.balldontlie.io',
+    rateLimit: 30,
+    supportsSchedule: 1,
+    tier: 'official_api',
+    notes:
+      'Official documented Basketball REST API providing NBA games, historical scores, schedules, and team/player statistics. Requires BALLDONTLIE_API_KEY on server.',
+  },
+  {
+    id: 'tennis-authorized-feed',
+    name: 'Tennis Authorized Data Feed Adapter',
+    category: 'matches',
+    sports: ['tennis'],
+    requiresKey: 1,
+    envVar: 'TENNIS_FEED_URL',
+    docsUrl: '',
+    rateLimit: 20,
+    supportsSchedule: 1,
+    tier: 'authorized_partner',
+    notes:
+      'Authorized HTTPS Tennis results & odds adapter (no scraping or unverified endpoints). Configure TENNIS_FEED_URL + TENNIS_API_KEY on server, or import verified Tennis CSV/Excel files.',
   },
 ];
 

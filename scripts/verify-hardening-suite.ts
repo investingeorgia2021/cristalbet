@@ -200,10 +200,11 @@ async function main() {
   assert.equal(evalRes.byLeague[0].key, 'EvalPremier');
   console.log('   PASS: Independent Prediction Evaluation Engine verified.');
 
-  console.log('4) Testing Probability Calibration (Platt, Isotonic PAVA monotonicity, Beta, insufficient_data guard)...');
+  console.log('4) Testing Probability Calibration (Platt, Isotonic PAVA monotonicity, Beta, 3-way split, insufficient_data guard)...');
   const smallCal = evaluateAndCompareCalibrators({
     sportId: 'football',
-    calibrationSlice: [{ prob: 0.7, outcome: 1 }],
+    calibrationTrainSlice: [{ prob: 0.7, outcome: 1 }],
+    validationSlice: [{ prob: 0.6, outcome: 1 }],
     holdoutSlice: [{ prob: 0.5, outcome: 0 }],
     persistBest: true,
   });
@@ -220,12 +221,13 @@ async function main() {
       const outcome: 0 | 1 = ((k * 53) % 100) / 100 < trueP ? 1 : 0;
       return { prob: p, outcome };
     });
-  const calSlice = makeOverconfident(120, 1);
-  const holdSlice = makeOverconfident(60, 200);
+  const calTrainSlice = makeOverconfident(100, 1);
+  const calValSlice = makeOverconfident(40, 120);
+  const holdSlice = makeOverconfident(40, 220);
 
-  const platt = fitPlattScaler(calSlice);
-  const iso = fitIsotonicCalibrator(calSlice);
-  const beta = fitBetaCalibrator(calSlice);
+  const platt = fitPlattScaler(calTrainSlice);
+  const iso = fitIsotonicCalibrator(calTrainSlice);
+  const beta = fitBetaCalibrator(calTrainSlice);
   // Verify PAVA monotonicity across knots and grid
   for (let i = 1; i < iso.knots.length; i++) {
     assert.ok(iso.knots[i].y >= iso.knots[i - 1].y - 1e-9, 'Isotonic knots must be monotonically non-decreasing');
@@ -240,17 +242,21 @@ async function main() {
   const calComp = evaluateAndCompareCalibrators({
     sportId: 'football',
     marketType: '1X2',
-    calibrationSlice: calSlice,
+    calibrationTrainSlice: calTrainSlice,
+    validationSlice: calValSlice,
     holdoutSlice: holdSlice,
     persistBest: true,
   });
   assert.equal(calComp.status, 'ok');
+  assert.equal(calComp.leakageGuarantee.holdoutUsedForSelection, false);
+  assert.ok(calComp.validationComparison !== null);
+  assert.ok(calComp.holdoutReport !== null);
   assert.ok(calComp.comparison !== null);
   assert.ok(calComp.comparison.uncalibrated.logLoss !== null);
   assert.ok(calComp.comparison.platt.logLoss !== null);
   assert.ok(calComp.comparison.isotonic.logLoss !== null);
   assert.ok(calComp.comparison.beta.logLoss !== null);
-  console.log('   PASS: Platt, Isotonic (PAVA monotonic), Beta calibration & insufficient-data guard verified.');
+  console.log('   PASS: Platt, Isotonic (PAVA monotonic), Beta 3-way calibration & insufficient-data guard verified.');
 
   console.log('5) Testing Source Reliability & Quarantine Scanner...');
   insertMatch.run('bad-m-score', 'football', 'QLeague', '2025', '2025-05-01T18:00:00Z', '2025-05-01', 'BadH', 'BadA', 'badh', 'bada', 'finished', null, null, 'openliga-db');
@@ -375,8 +381,16 @@ async function main() {
     const monRes = await fetch(`${base}/api/historical/monitoring`);
     assert.equal(monRes.status, 200);
     const monJson = await monRes.json();
+    assert.equal(monJson.redacted, true);
+    assert.equal(monJson.securityEvents, null);
     assert.equal(monJson.rateLimiter.mode, 'memory_degraded');
     assert.ok(monJson.quarantinedRecords >= 3);
+
+    const monAdminRes = await fetch(`${base}/api/historical/monitoring`, { headers: authHeader });
+    assert.equal(monAdminRes.status, 200);
+    const monAdminJson = await monAdminRes.json();
+    assert.equal(monAdminJson.redacted, false);
+    assert.ok(monAdminJson.securityEvents !== null);
 
     const srcRes = await fetch(`${base}/api/historical/sources/reliability`);
     assert.equal(srcRes.status, 200);
@@ -451,7 +465,8 @@ async function main() {
     assert.ok(secRows.some((r) => r.event_type === 'rate_limit'), '429 rate limit event must be logged');
     assert.ok(secRows.every((r) => !r.ip_hash.includes('.') && !r.ip_hash.includes(':')), 'Security logs must store hashed IP only, never raw IP');
 
-    const finalSnap = getMonitoringSnapshot();
+    const finalSnap = getMonitoringSnapshot({ includeSensitive: true });
+    assert.ok(finalSnap.securityEvents !== null);
     assert.ok(finalSnap.securityEvents.rateLimitEvents >= 1);
     assert.ok(finalSnap.securityEvents.authFailures >= 1);
     console.log('   PASS: All hardening endpoints, auth gates, X-RateLimit-Mode, and hashed-IP security logs verified.');

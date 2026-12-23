@@ -490,6 +490,10 @@ export function settleTrackedPredictions(): { settled: number; skipped: number }
               AND closing_at IS NOT NULL
               AND closing_home IS NOT NULL AND closing_home > 1
               AND closing_away IS NOT NULL AND closing_away > 1
+              AND NOT EXISTS (
+                SELECT 1 FROM data_quarantine dq
+                WHERE dq.status = 'quarantined' AND dq.entity_type = 'odds' AND dq.entity_id = historical_odds.id
+              )
             ORDER BY closing_at DESC LIMIT 1
           `)
           .get(row.match_id, row.market_type) as

@@ -12,6 +12,7 @@ import {
 import { getActiveModelVersion } from './modelRegistry.ts';
 import { runDataQualityAudit } from './dataQuality.ts';
 import { settleSelectionProfit } from './quantRiskEngine.ts';
+import { applyCalibrator, getActiveCalibrator } from './calibrationEngine.ts';
 
 export type ModelName =
   | 'elo'
@@ -187,6 +188,18 @@ export interface MatchPredictionOutput {
   correctScoreTop?: Array<{ score: string; prob: number }>;
   uncertaintyReasons: string[];
   limitations: string[];
+  calibrationStatus?: 'applied' | 'unavailable' | 'insufficient_data' | 'invalid_calibrator';
+  calibration?: {
+    status: 'applied' | 'unavailable' | 'insufficient_data' | 'invalid_calibrator';
+    marketType: '1X2' | 'ML';
+    method: string | null;
+    calibratorId: string | null;
+    trainSampleSize: number | null;
+    valSampleSize: number | null;
+    holdoutSampleSize: number | null;
+    rawProbabilities: { home: number; draw: number; away: number };
+    note: string;
+  };
 }
 
 export interface BacktestParams {
@@ -343,6 +356,16 @@ export interface DeepOddsAnalysis {
     marketImpliedPct: number;
     avgBrierDelta: number;
   }>;
+  provenance?: {
+    closingMetricsSource: 'verified_closing_only';
+    closingVerifiedCount: number;
+    currentOnlyCount: number;
+    openingOnlyCount: number;
+    incompleteCount: number;
+    closingExcludedIncomplete1X2: number;
+    marginSampleSizes: { crystalbet: number; benchmark: number };
+    driftSampleSize: number;
+  };
   warnings: string[];
 }
 
@@ -636,11 +659,18 @@ function updateGbdt(
   model.updates++;
 }
 
-export function computeOddsImpliedAndMargin(home?: number | null, draw?: number | null, away?: number | null) {
+export function computeOddsImpliedAndMargin(
+  home?: number | null,
+  draw?: number | null,
+  away?: number | null,
+  marketType?: '1X2' | 'ML' | string
+) {
   const ih = home && home > 1 ? 1 / home : null;
   const id = draw && draw > 1 ? 1 / draw : null;
   const ia = away && away > 1 ? 1 / away : null;
-  if (ih === null || ia === null) {
+  // H3: Reject incomplete 1X2 markets missing a valid draw leg from fair probability & margin calculations
+  const missingRequiredDraw = marketType === '1X2' && id === null;
+  if (ih === null || ia === null || missingRequiredDraw) {
     return {
       impliedHome: ih,
       impliedDraw: id,
@@ -651,13 +681,13 @@ export function computeOddsImpliedAndMargin(home?: number | null, draw?: number 
       marginPct: null,
     };
   }
-  const sum = ih + (id ?? 0) + ia;
+  const sum = ih + (marketType === 'ML' ? 0 : id ?? 0) + ia;
   return {
     impliedHome: ih,
-    impliedDraw: id,
+    impliedDraw: marketType === 'ML' ? null : id,
     impliedAway: ia,
     fairHome: ih / sum,
-    fairDraw: id !== null ? id / sum : null,
+    fairDraw: marketType === 'ML' ? null : id !== null ? id / sum : null,
     fairAway: ia / sum,
     marginPct: (sum - 1) * 100,
   };
@@ -674,6 +704,7 @@ function getFinishedHistoricalMatches(filters: {
     "status = 'finished'",
     'home_score IS NOT NULL',
     'away_score IS NOT NULL',
+    "NOT EXISTS (SELECT 1 FROM data_quarantine dq WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = historical_matches.id)",
   ];
   const args: Array<string | number> = [];
   if (filters.sportId && filters.sportId !== 'all') {
@@ -1435,6 +1466,51 @@ export function predictHistoricalMatchup(params: {
     chosen = modelTriplets[model];
   }
 
+  // H1: Apply active probability calibrator strictly by (sport_id, market_type)
+  const rawChosen: ProbTriplet = { home: chosen.home, draw: allowDraw ? chosen.draw : 0, away: chosen.away };
+  const targetMarketType: '1X2' | 'ML' = allowDraw ? '1X2' : 'ML';
+  let activeCal: ReturnType<typeof getActiveCalibrator> = null;
+  let calibrationStatus: 'applied' | 'unavailable' | 'insufficient_data' | 'invalid_calibrator' =
+    ratings.sampleSize < 25 ? 'insufficient_data' : 'unavailable';
+  let calNote =
+    ratings.sampleSize < 25
+      ? 'Insufficient verified historical sample for calibration; uncalibrated base model output returned.'
+      : `No active calibrator registered for (${sport === 'ice-hockey' ? 'hockey' : sport}, ${targetMarketType}); uncalibrated base model output returned.`;
+
+  try {
+    activeCal = getActiveCalibrator(sport === 'ice-hockey' ? 'hockey' : sport, targetMarketType);
+    if (activeCal) {
+      if (allowDraw) {
+        const ch = applyCalibrator(activeCal.params, rawChosen.home);
+        const cd = applyCalibrator(activeCal.params, rawChosen.draw);
+        const ca = applyCalibrator(activeCal.params, rawChosen.away);
+        if (Number.isFinite(ch) && Number.isFinite(cd) && Number.isFinite(ca) && ch + cd + ca > 0) {
+          chosen = normalizeTriplet(ch, cd, ca, true);
+          calibrationStatus = 'applied';
+          calNote = `Applied ${activeCal.method} calibrator (${activeCal.id.slice(0, 8)}) normalized to sum=1.0 for 1X2.`;
+        } else {
+          calibrationStatus = 'invalid_calibrator';
+          calNote = 'Active calibrator produced non-finite output; fell back to uncalibrated base model.';
+        }
+      } else {
+        const ch = applyCalibrator(activeCal.params, rawChosen.home);
+        const ca = applyCalibrator(activeCal.params, rawChosen.away);
+        if (Number.isFinite(ch) && Number.isFinite(ca) && ch + ca > 0) {
+          chosen = normalizeTriplet(ch, 0, ca, false);
+          calibrationStatus = 'applied';
+          calNote = `Applied ${activeCal.method} calibrator (${activeCal.id.slice(0, 8)}) normalized to sum=1.0 for 2-way ML (draw=0).`;
+        } else {
+          calibrationStatus = 'invalid_calibrator';
+          calNote = 'Active calibrator produced non-finite output; fell back to uncalibrated base model.';
+        }
+      }
+    }
+  } catch {
+    activeCal = null;
+    calibrationStatus = 'invalid_calibrator';
+    calNote = 'Active calibrator payload is corrupted or invalid; fell back to uncalibrated base model.';
+  }
+
   const mostLikelyOutcome: 'home' | 'draw' | 'away' =
     chosen.home >= chosen.draw && chosen.home >= chosen.away
       ? 'home'
@@ -1447,11 +1523,18 @@ export function predictHistoricalMatchup(params: {
   const spread = Math.max(...homePcts) - Math.min(...homePcts);
   const modelAgreementPct = Math.round(Math.max(20, Math.min(99, 100 - spread * 2.2)));
 
-  // Fix Bug #12: Filter by sport_id to prevent cross-sport odds collisions
+  // H5: Exclude quarantined matches & odds rows; filter by sport_id and matching market_type
   const latestMatch = db
     .prepare(`
       SELECT id FROM historical_matches
-      WHERE source_type != 'demo' AND sport_id = ? AND home_team_norm = ? AND away_team_norm = ?
+      WHERE source_type != 'demo'
+        AND sport_id = ?
+        AND home_team_norm = ?
+        AND away_team_norm = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM data_quarantine dq
+          WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = historical_matches.id
+        )
       ORDER BY kickoff_at DESC LIMIT 1
     `)
     .get(sport === 'ice-hockey' ? 'hockey' : sport, homeNorm, awayNorm) as { id: string } | undefined;
@@ -1470,31 +1553,59 @@ export function predictHistoricalMatchup(params: {
         SELECT ho.*, b.name AS bookmaker_name
         FROM historical_odds ho
         JOIN bookmakers b ON b.id = ho.bookmaker_id
-        WHERE ho.match_id = ? AND ho.market_type = '1X2'
+        WHERE ho.match_id = ?
+          AND ho.market_type = ?
+          AND ho.source_type != 'demo'
+          AND NOT EXISTS (
+            SELECT 1 FROM data_quarantine dq
+            WHERE dq.status = 'quarantined' AND dq.entity_type = 'odds' AND dq.entity_id = ho.id
+          )
         ORDER BY ho.is_crystalbet DESC, ho.updated_at DESC
       `)
-      .all(latestMatch.id) as Array<{
+      .all(latestMatch.id, targetMarketType) as Array<{
       bookmaker_name: string;
       is_crystalbet: number;
       odds_phase: string;
+      market_type: '1X2' | 'ML';
       opening_home: number | null;
+      opening_draw: number | null;
+      opening_away: number | null;
+      opening_at: string | null;
       closing_home: number | null;
       closing_draw: number | null;
       closing_away: number | null;
+      closing_at: string | null;
       current_home: number | null;
       current_draw: number | null;
       current_away: number | null;
     }>;
 
+    // H3: Strictly separate verified closing odds — NEVER fall back to current/opening as closing!
     for (const o of oddsRows) {
-      const ho = o.closing_home ?? o.current_home ?? o.opening_home;
-      const dr = o.closing_draw ?? o.current_draw;
-      const ao = o.closing_away ?? o.current_away;
-      const calc = computeOddsImpliedAndMargin(ho, dr, ao);
+      const is3Way = o.market_type === '1X2';
+      const hasVerifiedClose =
+        Boolean(o.closing_at && Number.isFinite(Date.parse(o.closing_at))) &&
+        o.closing_home !== null && o.closing_home > 1 &&
+        o.closing_away !== null && o.closing_away > 1 &&
+        (!is3Way || (o.closing_draw !== null && o.closing_draw > 1));
+      const hasVerifiedOpen =
+        Boolean(o.opening_at && Number.isFinite(Date.parse(o.opening_at))) &&
+        o.opening_home !== null && o.opening_home > 1 &&
+        o.opening_away !== null && o.opening_away > 1 &&
+        (!is3Way || (o.opening_draw !== null && o.opening_draw > 1));
+
+      const ho = hasVerifiedClose ? o.closing_home : null;
+      const dr = hasVerifiedClose ? o.closing_draw : null;
+      const ao = hasVerifiedClose ? o.closing_away : null;
+      const calc = computeOddsImpliedAndMargin(ho, dr, ao, o.market_type);
       const edgePct = ho && ho > 1 ? (chosen.home * ho - 1) * 100 : null;
       const driftHomePct =
-        o.opening_home && ho && o.opening_home > 1
-          ? Number((((ho - o.opening_home) / o.opening_home) * 100).toFixed(2))
+        hasVerifiedClose &&
+        hasVerifiedOpen &&
+        o.opening_home &&
+        o.closing_home &&
+        Date.parse(o.closing_at!) >= Date.parse(o.opening_at!)
+          ? Number((((o.closing_home - o.opening_home) / o.opening_home) * 100).toFixed(2))
           : null;
 
       marketComparison.push({
@@ -1515,7 +1626,7 @@ export function predictHistoricalMatchup(params: {
         driftHomePct,
       });
 
-      if (o.is_crystalbet === 1 && !crystalbetImplied) {
+      if (o.is_crystalbet === 1 && !crystalbetImplied && hasVerifiedClose) {
         crystalbetImplied = {
           home: calc.impliedHome ? Number((calc.impliedHome * 100).toFixed(1)) : null,
           draw: calc.impliedDraw ? Number((calc.impliedDraw * 100).toFixed(1)) : null,
@@ -1530,7 +1641,7 @@ export function predictHistoricalMatchup(params: {
           awayOdds: ao,
           driftHomePct,
         };
-      } else if (o.is_crystalbet === 0 && calc.fairHome !== null && calc.fairAway !== null) {
+      } else if (o.is_crystalbet === 0 && hasVerifiedClose && calc.fairHome !== null && calc.fairAway !== null) {
         benchHomeFairSum += calc.fairHome;
         benchDrawFairSum += calc.fairDraw ?? 0;
         benchAwayFairSum += calc.fairAway;
@@ -1752,6 +1863,22 @@ export function predictHistoricalMatchup(params: {
     correctScoreTop,
     uncertaintyReasons,
     limitations,
+    calibrationStatus,
+    calibration: {
+      status: calibrationStatus,
+      marketType: targetMarketType,
+      method: activeCal?.method ?? null,
+      calibratorId: activeCal?.id ?? null,
+      trainSampleSize: activeCal?.calSampleSize ?? null,
+      valSampleSize: activeCal?.valSampleSize ?? null,
+      holdoutSampleSize: activeCal?.holdoutSampleSize ?? null,
+      rawProbabilities: {
+        home: Number((rawChosen.home * 100).toFixed(2)),
+        draw: Number((rawChosen.draw * 100).toFixed(2)),
+        away: Number((rawChosen.away * 100).toFixed(2)),
+      },
+      note: calNote,
+    },
   };
 }
 
@@ -1788,7 +1915,20 @@ function loadOddsByMatchMap(
              ho.closing_home, ho.closing_draw, ho.closing_away, ho.closing_at
       FROM historical_odds ho
       JOIN bookmakers b ON b.id = ho.bookmaker_id
-      WHERE ho.source_type != 'demo' AND ho.odds_phase = 'prematch' AND ho.market_type = ? ${oddsScopeClause}
+      JOIN historical_matches hm ON hm.id = ho.match_id
+      WHERE ho.source_type != 'demo'
+        AND hm.source_type != 'demo'
+        AND ho.odds_phase = 'prematch'
+        AND ho.market_type = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM data_quarantine dq
+          WHERE dq.status = 'quarantined' AND dq.entity_type = 'odds' AND dq.entity_id = ho.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM data_quarantine dq
+          WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id
+        )
+        ${oddsScopeClause}
       ORDER BY ho.is_crystalbet DESC, (ho.closing_at IS NOT NULL) DESC, ho.updated_at DESC
     `)
     .all(marketType) as Array<{
@@ -2652,7 +2792,12 @@ export function analyzeOddsMovementDepth(params: {
   const scope = params.bookmakerScope || 'all';
   const phase = params.oddsPhase || 'all';
 
-  const clauses = ["ho.source_type != 'demo'", "hm.source_type != 'demo'"];
+  const clauses = [
+    "ho.source_type != 'demo'",
+    "hm.source_type != 'demo'",
+    "NOT EXISTS (SELECT 1 FROM data_quarantine dq WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = hm.id)",
+    "NOT EXISTS (SELECT 1 FROM data_quarantine dq WHERE dq.status = 'quarantined' AND dq.entity_type = 'odds' AND dq.entity_id = ho.id)",
+  ];
   const args: Array<string | number> = [];
   if (sport !== 'all') {
     clauses.push('hm.sport_id = ?');
@@ -2686,12 +2831,14 @@ export function analyzeOddsMovementDepth(params: {
     opening_home: number | null;
     opening_draw: number | null;
     opening_away: number | null;
+    opening_at: string | null;
     current_home: number | null;
     current_draw: number | null;
     current_away: number | null;
     closing_home: number | null;
     closing_draw: number | null;
     closing_away: number | null;
+    closing_at: string | null;
     sport_id: string;
     league_name: string;
     match_status: string;
@@ -2716,7 +2863,12 @@ export function analyzeOddsMovementDepth(params: {
     mHits = 0,
     mEvalN = 0;
 
-  // Drift buckets (1X2 home opening -> closing/current)
+  let closingVerifiedCount = 0;
+  let currentOnlyCount = 0;
+  let openingOnlyCount = 0;
+  let incompleteCount = 0;
+  let closingExcludedIncomplete1X2 = 0;
+
   const driftDefs = [
     { key: 'Strong Shorten (≤ -5%)', min: -Infinity, max: -5, n: 0, hWins: 0, impSum: 0 },
     { key: 'Moderate Shorten (-5% to -1.5%)', min: -5, max: -1.5, n: 0, hWins: 0, impSum: 0 },
@@ -2738,7 +2890,6 @@ export function analyzeOddsMovementDepth(params: {
   >();
   const marketAgg = new Map<string, { marketType: string; oddsPhase: string; n: number; marginSum: number; marginN: number }>();
 
-  // Online model predictions for league Brier & disagreement comparisons (football default)
   const modelStepByMatch = new Map<string, ProbTriplet>();
   if (rows.length > 0) {
     const finMatches = getFinishedHistoricalMatches({ sportId: sport === 'all' ? 'football' : sport });
@@ -2757,14 +2908,42 @@ export function analyzeOddsMovementDepth(params: {
     { key: 'Model ≥ +8% vs Market', minEdge: 8, n: 0, hits: 0, impSum: 0, brierDeltaSum: 0 },
   ];
 
+  // H3: Strictly separate verified closing, opening-only, and current-only.
+  // NEVER use current_* or opening_* as closing substitutes!
   for (const r of rows) {
     if (r.is_crystalbet === 1) cbMarkets++;
     else bmMarkets++;
 
-    const refH = r.closing_home ?? r.current_home ?? r.opening_home;
-    const refD = r.closing_draw ?? r.current_draw ?? r.opening_draw;
-    const refA = r.closing_away ?? r.current_away ?? r.opening_away;
-    const calc = computeOddsImpliedAndMargin(refH, refD, refA);
+    const is3Way = r.market_type === '1X2';
+    const hasCloseTimestamp = Boolean(r.closing_at && Number.isFinite(Date.parse(r.closing_at)));
+    const hasOpenTimestamp = Boolean(r.opening_at && Number.isFinite(Date.parse(r.opening_at)));
+    const hasClosingComplete =
+      hasCloseTimestamp &&
+      r.closing_home !== null && r.closing_home > 1 &&
+      r.closing_away !== null && r.closing_away > 1 &&
+      (!is3Way || (r.closing_draw !== null && r.closing_draw > 1));
+    const hasOpeningComplete =
+      hasOpenTimestamp &&
+      r.opening_home !== null && r.opening_home > 1 &&
+      r.opening_away !== null && r.opening_away > 1 &&
+      (!is3Way || (r.opening_draw !== null && r.opening_draw > 1));
+    const hasCurrent =
+      r.current_home !== null && r.current_home > 1 &&
+      r.current_away !== null && r.current_away > 1;
+
+    if (is3Way && hasCloseTimestamp && !hasClosingComplete) {
+      closingExcludedIncomplete1X2++;
+    }
+
+    if (hasClosingComplete) closingVerifiedCount++;
+    else if (hasOpeningComplete) openingOnlyCount++;
+    else if (hasCurrent) currentOnlyCount++;
+    else incompleteCount++;
+
+    // Margin & closing-based metrics strictly use verified closing rows ONLY
+    const calc = hasClosingComplete
+      ? computeOddsImpliedAndMargin(r.closing_home, r.closing_draw, r.closing_away, r.market_type)
+      : { impliedHome: null, impliedDraw: null, impliedAway: null, fairHome: null, fairDraw: null, fairAway: null, marginPct: null };
 
     if (calc.marginPct !== null) {
       if (r.is_crystalbet === 1) {
@@ -2776,8 +2955,14 @@ export function analyzeOddsMovementDepth(params: {
       }
     }
 
+    const validPairOrder =
+      hasClosingComplete &&
+      hasOpeningComplete &&
+      Date.parse(r.closing_at!) >= Date.parse(r.opening_at!);
     const driftPct =
-      r.opening_home && refH && r.opening_home > 1 ? ((refH - r.opening_home) / r.opening_home) * 100 : null;
+      validPairOrder && r.opening_home && r.closing_home
+        ? ((r.closing_home - r.opening_home) / r.opening_home) * 100
+        : null;
     if (driftPct !== null) {
       absDriftSum += Math.abs(driftPct);
       absDriftN++;
@@ -2817,26 +3002,25 @@ export function analyzeOddsMovementDepth(params: {
     }
     marketAgg.set(mKey, mEnt);
 
-    // Evaluate against actual result on finished 1X2 markets
+    // Evaluate against actual result strictly on verified closing complete 1X2 markets
     const isFinished =
       r.match_status === 'finished' && r.home_score !== null && r.away_score !== null;
-    if (isFinished && r.market_type === '1X2' && calc.fairHome !== null && calc.fairAway !== null) {
+    if (isFinished && hasClosingComplete && r.market_type === '1X2' && calc.fairHome !== null && calc.fairDraw !== null && calc.fairAway !== null) {
       const hs = r.home_score!;
       const as = r.away_score!;
       const actual: 'home' | 'draw' | 'away' = hs > as ? 'home' : hs === as ? 'draw' : 'away';
       const yH = actual === 'home' ? 1 : 0;
       const yD = actual === 'draw' ? 1 : 0;
       const yA = actual === 'away' ? 1 : 0;
-      const mfD = calc.fairDraw ?? 0;
 
-      const mBrier = (calc.fairHome - yH) ** 2 + (mfD - yD) ** 2 + (calc.fairAway - yA) ** 2;
-      const mActP = actual === 'home' ? calc.fairHome : actual === 'draw' ? mfD : calc.fairAway;
+      const mBrier = (calc.fairHome - yH) ** 2 + (calc.fairDraw - yD) ** 2 + (calc.fairAway - yA) ** 2;
+      const mActP = actual === 'home' ? calc.fairHome : actual === 'draw' ? calc.fairDraw : calc.fairAway;
       mBrierSum += mBrier;
       mLlSum += -Math.log(clampProb(mActP));
       const mPred: 'home' | 'draw' | 'away' =
-        calc.fairHome >= mfD && calc.fairHome >= calc.fairAway
+        calc.fairHome >= calc.fairDraw && calc.fairHome >= calc.fairAway
           ? 'home'
-          : calc.fairAway >= mfD
+          : calc.fairAway >= calc.fairDraw
           ? 'away'
           : 'draw';
       if (mPred === actual) mHits++;
@@ -2845,18 +3029,11 @@ export function analyzeOddsMovementDepth(params: {
       lEnt.mBrier += mBrier;
       lEnt.mN++;
 
-      // Calibration bins
-      const pairs: Array<[number, number]> =
-        calc.fairDraw !== null
-          ? [
-              [calc.fairHome, yH],
-              [mfD, yD],
-              [calc.fairAway, yA],
-            ]
-          : [
-              [calc.fairHome, yH],
-              [calc.fairAway, yA],
-            ];
+      const pairs: Array<[number, number]> = [
+        [calc.fairHome, yH],
+        [calc.fairDraw, yD],
+        [calc.fairAway, yA],
+      ];
       for (const [prob, obs] of pairs) {
         const idx = Math.min(9, Math.max(0, Math.floor(prob * 10)));
         calBuckets[idx].predSum += prob;
@@ -2887,7 +3064,7 @@ export function analyzeOddsMovementDepth(params: {
             dbk.n++;
             dbk.hits += yH;
             dbk.impSum += calc.fairHome;
-            dbk.brierDeltaSum += mBrier - modBrier; // positive = model better than market
+            dbk.brierDeltaSum += mBrier - modBrier;
           }
         }
       }
@@ -2898,9 +3075,12 @@ export function analyzeOddsMovementDepth(params: {
 
   const warnings: string[] = [];
   if (rows.length === 0) {
-    warnings.push('No non-demo historical odds matched these filters yet. Import Crystalbet or benchmark CSV/Excel odds to unlock deep movement analysis.');
+    warnings.push('No non-demo, non-quarantined historical odds matched these filters yet.');
   } else if (mEvalN < 20) {
-    warnings.push(`Small odds-matched finished sample (n=${mEvalN}). Interpret drift correlation and calibration bins with caution.`);
+    warnings.push(`Small verified-closing finished sample (n=${mEvalN}). Current-only and opening-only rows are excluded from closing metrics.`);
+  }
+  if (currentOnlyCount > 0 || openingOnlyCount > 0) {
+    warnings.push(`Excluded ${currentOnlyCount} current-only and ${openingOnlyCount} opening-only records from closing Brier/LogLoss/margin/drift calculations.`);
   }
 
   return {
@@ -2968,6 +3148,16 @@ export function analyzeOddsMovementDepth(params: {
         marketImpliedPct: Number(((d.impSum / d.n) * 100).toFixed(1)),
         avgBrierDelta: Number((d.brierDeltaSum / d.n).toFixed(4)),
       })),
+    provenance: {
+      closingMetricsSource: 'verified_closing_only',
+      closingVerifiedCount,
+      currentOnlyCount,
+      openingOnlyCount,
+      incompleteCount,
+      closingExcludedIncomplete1X2,
+      marginSampleSizes: { crystalbet: cbMarginN, benchmark: bmMarginN },
+      driftSampleSize: absDriftN,
+    },
     warnings,
   };
 }

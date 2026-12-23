@@ -10,9 +10,19 @@ export function settleSelectionProfit(params: {
   outcome: SettlementOutcome;
   commissionPct?: number; // e.g., 2 for 2% exchange commission on net winning profit only
 }): number {
-  const stake = Math.max(0, Number.isFinite(params.stake) ? params.stake : 0);
-  const odds = Number.isFinite(params.odds) && params.odds > 1 ? params.odds : 1;
-  const comm = Math.max(0, Math.min(25, Number.isFinite(params.commissionPct) ? (params.commissionPct as number) : 0)) / 100;
+  if (!Number.isFinite(params.stake) || params.stake < 0) {
+    throw new RangeError('stake must be a finite non-negative number.');
+  }
+  if (!Number.isFinite(params.odds) || params.odds <= 1) {
+    throw new RangeError('odds must be a finite decimal value greater than 1.0.');
+  }
+  const commPct = params.commissionPct ?? 0;
+  if (!Number.isFinite(commPct) || commPct < 0 || commPct >= 50) {
+    throw new RangeError('commissionPct must be a finite number in [0, 50).');
+  }
+  const stake = params.stake;
+  const odds = params.odds;
+  const comm = commPct / 100;
 
   if (params.outcome === 'push' || params.outcome === 'void') return 0;
   if (params.outcome === 'loss') return Number((-stake).toFixed(4));
@@ -171,7 +181,7 @@ export function evaluateRecommendationDecision(params: {
   };
 }
 
-// ---------------- Analytical Risk Engine ----------------
+// ---------------- Analytical Risk Engine (Strict Input Validation — Zero Silent Clamping) ----------------
 export interface RiskAnalyticsOutput {
   probability: number;
   odds: number;
@@ -184,61 +194,154 @@ export interface RiskAnalyticsOutput {
   returnStdDev: number;
   estimatedDrawdownPct: number;
   riskOfRuinPct: number;
+  ev: {
+    perUnit: number;
+    pct: number;
+  };
+  kelly: {
+    fullFraction: number;
+    fractionalFraction: number;
+    multiplier: number;
+    recommendedExposurePct: number;
+    maxExposureCapPct: number;
+  };
+  variance: {
+    returnVariance: number;
+    returnStdDev: number;
+  };
+  drawdown: {
+    estimated95PctOver30Positions: number;
+    horizonPositions: 30;
+    assumption: string;
+  };
+  riskOfRuin: {
+    pct: number;
+    isApproximate: true;
+    model: 'approximate_simplified_gamblers_ruin';
+    assumptions: string[];
+    limitations: string[];
+  };
   disclaimer: string;
 }
 
 export function computeRiskAnalytics(params: {
-  probability: number; // 0..1
-  odds: number; // decimal > 1
-  kellyMultiplier?: number; // default 0.25 (quarter-Kelly)
-  maxExposureCapPct?: number; // default 5%
-  bankrollUnits?: number; // default 100 units for RoR estimate
-  commissionPct?: number;
+  probability: number; // strictly in (0, 1)
+  odds: number; // strictly in (1.01, 1000]
+  kellyMultiplier?: number; // strictly in (0, 1], default 0.25
+  maxExposureCapPct?: number; // strictly in (0, 25], default 5
+  bankrollUnits?: number; // strictly in [1, 100000], default 100
+  commissionPct?: number; // strictly in [0, 50), default 0
 }): RiskAnalyticsOutput {
-  const p = Math.max(1e-5, Math.min(1 - 1e-5, params.probability));
-  const rawOdds = Math.max(1.01, params.odds);
-  const comm = Math.max(0, Math.min(25, params.commissionPct ?? 0)) / 100;
+  if (!Number.isFinite(params.probability) || params.probability <= 0 || params.probability >= 1) {
+    throw new RangeError('probability must be a finite number strictly between 0 and 1.');
+  }
+  if (!Number.isFinite(params.odds) || params.odds <= 1.01 || params.odds > 1000) {
+    throw new RangeError('odds must be a finite decimal value strictly greater than 1.01 and at most 1000.');
+  }
+
+  const mult = params.kellyMultiplier ?? 0.25;
+  if (!Number.isFinite(mult) || mult <= 0 || mult > 1) {
+    throw new RangeError('kellyMultiplier must be a finite number in (0, 1].');
+  }
+
+  const maxCapPct = params.maxExposureCapPct ?? 5;
+  if (!Number.isFinite(maxCapPct) || maxCapPct <= 0 || maxCapPct > 25) {
+    throw new RangeError('maxExposureCapPct must be a finite number in (0, 25].');
+  }
+
+  const units = params.bankrollUnits ?? 100;
+  if (!Number.isFinite(units) || units < 1 || units > 100000) {
+    throw new RangeError('bankrollUnits must be a finite number in [1, 100000].');
+  }
+
+  const commPct = params.commissionPct ?? 0;
+  if (!Number.isFinite(commPct) || commPct < 0 || commPct >= 50) {
+    throw new RangeError('commissionPct must be a finite number in [0, 50).');
+  }
+
+  const p = params.probability;
+  const rawOdds = params.odds;
+  const comm = commPct / 100;
   const b = (rawOdds - 1) * (1 - comm); // net payout multiple per unit staked
   const q = 1 - p;
 
-  const ev = p * b - q; // expected profit per 1 unit staked
+  const evPerUnit = p * b - q;
   const fullKelly = Math.max(0, (b * p - q) / b);
-  const mult = Math.max(0.05, Math.min(1.0, params.kellyMultiplier ?? 0.25));
-  const maxCapPct = Math.max(0.5, Math.min(10, params.maxExposureCapPct ?? 5));
   const fractionalKelly = fullKelly * mult;
   const recommendedExposurePct = Math.min(maxCapPct, fractionalKelly * 100);
 
   // Per-unit return variance: E[R^2] - E[R]^2
-  const variance = p * (b - ev) ** 2 + q * (-1 - ev) ** 2;
+  const variance = p * (b - evPerUnit) ** 2 + q * (-1 - evPerUnit) ** 2;
   const stdDev = Math.sqrt(Math.max(0, variance));
 
-  // Analytical Risk of Ruin approximation for fixed unit sizing (simplified classic gambler's ruin bound)
-  const units = Math.max(5, Math.min(500, params.bankrollUnits ?? 100));
+  // APPROXIMATE Risk of Ruin bound (simplified fixed-unit gambler's ruin formula — NOT exact for proportional/Kelly staking)
   let riskOfRuin = 1.0;
-  if (ev > 0 && stdDev > 0) {
-    const edgeNorm = Math.min(0.95, ev / stdDev);
+  if (evPerUnit > 0 && stdDev > 0) {
+    const edgeNorm = Math.min(0.95, evPerUnit / stdDev);
     const ratio = (1 - edgeNorm) / (1 + edgeNorm);
-    // Effective bankroll expressed in units of fractional stake
     const effectiveUnits = Math.min(units, 40);
     riskOfRuin = Math.max(0, Math.min(1, ratio ** effectiveUnits));
   }
 
   // Approximate 95% short-run drawdown bound over 30 independent positions at recommendedExposurePct
   const f = recommendedExposurePct / 100;
-  const estDdPct = Math.min(100, Math.max(0, (1.645 * stdDev * Math.sqrt(30) - 30 * ev) * f * 100));
+  const estDdPct = Math.min(100, Math.max(0, (1.645 * stdDev * Math.sqrt(30) - 30 * evPerUnit) * f * 100));
+
+  const evPct = Number((evPerUnit * 100).toFixed(2));
+  const fullK = Number(fullKelly.toFixed(4));
+  const fracK = Number(fractionalKelly.toFixed(4));
+  const recExp = Number(recommendedExposurePct.toFixed(2));
+  const varR = Number(variance.toFixed(4));
+  const stdR = Number(stdDev.toFixed(4));
+  const ddR = Number(estDdPct.toFixed(2));
+  const rorPct = Number((riskOfRuin * 100).toFixed(2));
 
   return {
     probability: Number(p.toFixed(4)),
     odds: Number(rawOdds.toFixed(3)),
-    expectedValuePct: Number((ev * 100).toFixed(2)),
-    fullKellyFraction: Number(fullKelly.toFixed(4)),
-    fractionalKellyFraction: Number(fractionalKelly.toFixed(4)),
-    recommendedExposurePct: Number(recommendedExposurePct.toFixed(2)),
+    expectedValuePct: evPct,
+    fullKellyFraction: fullK,
+    fractionalKellyFraction: fracK,
+    recommendedExposurePct: recExp,
     maxExposureCapPct: Number(maxCapPct.toFixed(2)),
-    returnVariance: Number(variance.toFixed(4)),
-    returnStdDev: Number(stdDev.toFixed(4)),
-    estimatedDrawdownPct: Number(estDdPct.toFixed(2)),
-    riskOfRuinPct: Number((riskOfRuin * 100).toFixed(2)),
+    returnVariance: varR,
+    returnStdDev: stdR,
+    estimatedDrawdownPct: ddR,
+    riskOfRuinPct: rorPct,
+    ev: {
+      perUnit: Number(evPerUnit.toFixed(4)),
+      pct: evPct,
+    },
+    kelly: {
+      fullFraction: fullK,
+      fractionalFraction: fracK,
+      multiplier: Number(mult.toFixed(4)),
+      recommendedExposurePct: recExp,
+      maxExposureCapPct: Number(maxCapPct.toFixed(2)),
+    },
+    variance: {
+      returnVariance: varR,
+      returnStdDev: stdR,
+    },
+    drawdown: {
+      estimated95PctOver30Positions: ddR,
+      horizonPositions: 30,
+      assumption: 'Normal approximation assuming 30 independent identical binary positions at fixed exposure fraction.',
+    },
+    riskOfRuin: {
+      pct: rorPct,
+      isApproximate: true,
+      model: 'approximate_simplified_gamblers_ruin',
+      assumptions: [
+        'Independent and identically distributed (i.i.d.) outcomes.',
+        'True probability equals the supplied model probability with zero estimation error.',
+        'Constant edge-to-standard-deviation ratio capped at effective horizon <= 40 units.',
+      ],
+      limitations: [
+        'Not an exact formula for correlated events, variable odds, or dynamic fractional Kelly bankroll resizing.',
+        'Model calibration error and parameter uncertainty can materially increase actual ruin risk.',
+      ],
+    },
     disclaimer:
       'Purely analytical statistical risk simulation. Does not link to accounts, place wagers, or guarantee positive returns.',
   };

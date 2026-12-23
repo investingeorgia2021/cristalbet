@@ -190,7 +190,8 @@ export function evaluateTrackedPredictions(filters?: {
 }
 
 // ---------------- Data Source Reliability & Quarantine Scanner ----------------
-export function getSourceReliabilityReport() {
+export function getSourceReliabilityReport(options?: { includeSensitive?: boolean }) {
+  const includeSensitive = options?.includeSensitive ?? false;
   const providers = db
     .prepare(`
       SELECT p.id, p.name, p.category, p.reliability_tier,
@@ -203,13 +204,19 @@ export function getSourceReliabilityReport() {
 
   const sources = providers.map((p) => {
     const pid = String(p.id);
+    // H5: Exclude quarantined matches from verified reliability metrics
     const matchStats = db
       .prepare(`
         SELECT COUNT(*) AS total,
                SUM(CASE WHEN kickoff_at IS NOT NULL AND kickoff_at != '' THEN 1 ELSE 0 END) AS with_kickoff,
                SUM(CASE WHEN status = 'finished' AND (home_score IS NULL OR away_score IS NULL) THEN 1 ELSE 0 END) AS missing_scores
         FROM historical_matches
-        WHERE provider_id = ? AND source_type != 'demo'
+        WHERE provider_id = ?
+          AND source_type != 'demo'
+          AND NOT EXISTS (
+            SELECT 1 FROM data_quarantine dq
+            WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = historical_matches.id
+          )
       `)
       .get(pid) as { total: number; with_kickoff: number | null; missing_scores: number | null };
 
@@ -218,7 +225,12 @@ export function getSourceReliabilityReport() {
         SELECT COUNT(*) AS dup_groups FROM (
           SELECT sport_id, home_team_norm, away_team_norm, match_date, COUNT(*) AS c
           FROM historical_matches
-          WHERE provider_id = ? AND source_type != 'demo'
+          WHERE provider_id = ?
+            AND source_type != 'demo'
+            AND NOT EXISTS (
+              SELECT 1 FROM data_quarantine dq
+              WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = historical_matches.id
+            )
           GROUP BY sport_id, home_team_norm, away_team_norm, match_date
           HAVING c > 1
         )
@@ -271,9 +283,10 @@ export function getSourceReliabilityReport() {
       healthStatus: p.health_status ? String(p.health_status) : 'unknown',
       configured: Number(p.configured) === 1,
       lastSuccessAt: p.last_success_at ? String(p.last_success_at) : null,
-      lastError: p.last_error ? String(p.last_error) : null,
+      hasError: Boolean(p.last_error),
+      lastError: includeSensitive && p.last_error ? String(p.last_error).slice(0, 200) : null,
       recordsSynced: Number(p.records_synced ?? 0),
-      totalMatches: total,
+      totalMatches: total, // strictly verified, non-quarantined matches
       completenessPct,
       timestampReliabilityPct,
       duplicateRatePct,
@@ -389,16 +402,127 @@ export function listQuarantineItems(limit = 50) {
     .all(Math.max(1, Math.min(200, limit)));
 }
 
-// ---------------- Live Monitoring Snapshot (Real SQLite Only — Zero Demo Numbers) ----------------
-export function getMonitoringSnapshot() {
-  const rateLimiter = getRateLimiterStatus();
-  const sources = getSourceReliabilityReport();
+export function resolveQuarantineItem(id: string, resolutionNote?: string) {
+  const row = db.prepare('SELECT * FROM data_quarantine WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  if (row.status === 'resolved') {
+    return { id, status: 'resolved' as const, alreadyResolved: true };
+  }
+  let details: Record<string, unknown> = {};
+  try {
+    details = JSON.parse(String(row.details_json || '{}')) as Record<string, unknown>;
+  } catch {
+    details = {};
+  }
+  details.resolutionNote = resolutionNote ? resolutionNote.slice(0, 240) : 'Manually verified and resolved by admin.';
+  const resolvedAt = new Date().toISOString();
+  db.prepare(
+    "UPDATE data_quarantine SET status = 'resolved', resolved_at = ?, details_json = ? WHERE id = ?"
+  ).run(resolvedAt, JSON.stringify(details), id);
+  return { id, status: 'resolved' as const, resolvedAt, alreadyResolved: false };
+}
+
+export function recheckQuarantineItem(id: string): {
+  found: boolean;
+  resolved: boolean;
+  status: string | null;
+  reason: string;
+} {
+  const row = db.prepare('SELECT * FROM data_quarantine WHERE id = ?').get(id) as
+    | { id: string; entity_type: string; entity_id: string; reason: string; status: string }
+    | undefined;
+  if (!row) {
+    return { found: false, resolved: false, status: null, reason: 'Quarantine entry not found.' };
+  }
+  if (row.status === 'resolved') {
+    return { found: true, resolved: true, status: 'resolved', reason: 'Already resolved.' };
+  }
+
+  let defectFixed = false;
+  let checkMessage = 'Defect is still present.';
+
+  if (row.entity_type === 'match' && row.reason === 'finished_match_invalid_or_missing_score') {
+    const m = db
+      .prepare('SELECT status, home_score, away_score FROM historical_matches WHERE id = ?')
+      .get(row.entity_id) as { status: string; home_score: number | null; away_score: number | null } | undefined;
+    if (!m) {
+      defectFixed = true;
+      checkMessage = 'Referenced match record no longer exists.';
+    } else if (
+      m.status !== 'finished' ||
+      (m.home_score !== null && m.away_score !== null && m.home_score >= 0 && m.away_score >= 0)
+    ) {
+      defectFixed = true;
+      checkMessage = 'Match score defect cleared after recheck.';
+    }
+  } else if (row.entity_type === 'odds' && row.reason === 'odds_closing_before_opening') {
+    const o = db
+      .prepare('SELECT opening_at, closing_at FROM historical_odds WHERE id = ?')
+      .get(row.entity_id) as { opening_at: string | null; closing_at: string | null } | undefined;
+    if (!o || !o.opening_at || !o.closing_at || o.closing_at >= o.opening_at) {
+      defectFixed = true;
+      checkMessage = 'Odds timestamp ordering defect cleared after recheck.';
+    }
+  } else if (row.entity_type === 'odds' && row.reason === 'odds_incomplete_1x2_missing_draw') {
+    const o = db
+      .prepare('SELECT market_type, opening_at, opening_draw, closing_at, closing_draw FROM historical_odds WHERE id = ?')
+      .get(row.entity_id) as
+      | {
+          market_type: string;
+          opening_at: string | null;
+          opening_draw: number | null;
+          closing_at: string | null;
+          closing_draw: number | null;
+        }
+      | undefined;
+    if (
+      !o ||
+      o.market_type !== '1X2' ||
+      ((!o.closing_at || (o.closing_draw !== null && o.closing_draw > 1)) &&
+        (!o.opening_at || (o.opening_draw !== null && o.opening_draw > 1)))
+    ) {
+      defectFixed = true;
+      checkMessage = '1X2 draw leg completeness defect cleared after recheck.';
+    }
+  }
+
+  if (defectFixed) {
+    resolveQuarantineItem(id, checkMessage);
+    return { found: true, resolved: true, status: 'resolved', reason: checkMessage };
+  }
+  return { found: true, resolved: false, status: 'quarantined', reason: checkMessage };
+}
+
+// ---------------- Live Monitoring Snapshot (Real SQLite Only — Redacted for Public Callers) ----------------
+export function getMonitoringSnapshot(options?: { includeSensitive?: boolean }) {
+  const includeSensitive = options?.includeSensitive ?? false;
+  const rawRl = getRateLimiterStatus();
+  const rateLimiter = includeSensitive
+    ? rawRl
+    : {
+        mode: rawRl.mode,
+        configured: rawRl.configured,
+        healthy: rawRl.healthy,
+        distributed: rawRl.distributed,
+        provider: rawRl.provider,
+        lastErrorKind: rawRl.lastErrorKind === 'none' || rawRl.lastErrorKind === 'not_configured' ? rawRl.lastErrorKind : 'degraded',
+        lastCheckAt: rawRl.lastCheckAt,
+        lastHealthyAt: rawRl.lastHealthyAt,
+        degradedReason: rawRl.mode === 'redis' ? null : rawRl.configured ? 'distributed_limiter_unavailable' : 'redis_not_configured',
+      };
+
+  const sources = getSourceReliabilityReport({ includeSensitive });
 
   const matchCounts = db
     .prepare(`
       SELECT COUNT(*) AS total,
              SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END) AS finished
-      FROM historical_matches WHERE source_type != 'demo'
+      FROM historical_matches
+      WHERE source_type != 'demo'
+        AND NOT EXISTS (
+          SELECT 1 FROM data_quarantine dq
+          WHERE dq.status = 'quarantined' AND dq.entity_type = 'match' AND dq.entity_id = historical_matches.id
+        )
     `)
     .get() as { total: number; finished: number | null };
 
@@ -440,7 +564,9 @@ export function getMonitoringSnapshot() {
     .all();
 
   const recentDrift = db
-    .prepare('SELECT * FROM model_drift_events ORDER BY detected_at DESC LIMIT 10')
+    .prepare(
+      'SELECT id, sport_id, model_version_tag, status, psi_score, delta_log_loss, sample_size, detected_at FROM model_drift_events ORDER BY detected_at DESC LIMIT 10'
+    )
     .all();
 
   const securityCounts = db
@@ -455,16 +581,26 @@ export function getMonitoringSnapshot() {
     .prepare('SELECT MAX(last_sync_at) AS last_sync_at FROM data_source_status')
     .get() as { last_sync_at: string | null };
 
-  const secMap = { rateLimitEvents: 0, authFailures: 0, apiErrors: 0, validationErrors: 0 };
+  const secMap = {
+    rateLimitEvents: 0,
+    authFailures: 0,
+    apiErrors: 0,
+    validationErrors: 0,
+    redisTimeouts: 0,
+    redisAuthFailures: 0,
+  };
   for (const s of securityCounts) {
     if (s.event_type === 'rate_limit') secMap.rateLimitEvents = s.count;
     if (s.event_type === 'auth_failure') secMap.authFailures = s.count;
     if (s.event_type === 'api_error') secMap.apiErrors = s.count;
     if (s.event_type === 'validation_error') secMap.validationErrors = s.count;
+    if (s.event_type === 'redis_timeout') secMap.redisTimeouts = s.count;
+    if (s.event_type === 'redis_auth_failure') secMap.redisAuthFailures = s.count;
   }
 
   return {
     generatedAt: new Date().toISOString(),
+    redacted: !includeSensitive,
     rateLimiter,
     dataSources: sources.sources,
     quarantinedRecords: sources.totalQuarantined,
@@ -495,7 +631,8 @@ export function getMonitoringSnapshot() {
           createdAt: String(latestEval.created_at),
         }
       : null,
-    securityEvents: secMap,
+    // Detailed security counters strictly reserved for authenticated admin sessions
+    securityEvents: includeSensitive ? secMap : null,
     driftEvents: recentDrift,
     modelVersions,
   };

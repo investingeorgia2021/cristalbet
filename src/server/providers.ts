@@ -49,26 +49,128 @@ export function checkRateLimit(providerId: string, maxPerMin: number): { allowed
   return { allowed: true, remaining: Math.max(0, maxPerMin - timestamps.length) };
 }
 
-// Exponential backoff retry wrapper for external HTTP APIs
-async function fetchWithRetry(
+export type ProviderErrorKind =
+  | 'timeout'
+  | 'rate_limit'
+  | 'auth_failure'
+  | 'http_error'
+  | 'network_error'
+  | 'validation_error'
+  | 'unconfigured'
+  | 'locked'
+  | 'unknown';
+
+export function sanitizeErrorMessage(raw: string): string {
+  return safeText(
+    raw
+      .replace(/apiKey=[^&\s]+/gi, 'apiKey=[REDACTED]')
+      .replace(/token=[^&\s]+/gi, 'token=[REDACTED]')
+      .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [REDACTED]')
+      .replace(/(x-auth-token|x-apisports-key|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]'),
+    400
+  );
+}
+
+export function logProviderError(input: {
+  providerId: string;
+  operation: string;
+  errorKind: ProviderErrorKind;
+  httpStatus?: number | null;
+  message: string;
+  retryCount?: number;
+}): void {
+  try {
+    db.prepare(`
+      INSERT INTO provider_error_logs(
+        id, provider_id, operation, error_kind, http_status, message, retry_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      randomUUID(),
+      input.providerId,
+      safeText(input.operation, 80) || 'sync',
+      input.errorKind,
+      typeof input.httpStatus === 'number' && Number.isFinite(input.httpStatus) ? Math.trunc(input.httpStatus) : null,
+      sanitizeErrorMessage(input.message || 'Provider error'),
+      Math.max(0, Math.trunc(input.retryCount ?? 0))
+    );
+  } catch {
+    // Non-fatal: never crash ingestion if provider_id is synthetic or log write fails
+  }
+}
+
+export interface FetchRetryOptions {
+  providerId?: string;
+  operation?: string;
+  maxRetries?: number;
+  backoffBaseMs?: number;
+  timeoutMs?: number;
+}
+
+// Exponential backoff retry wrapper for external HTTP APIs with structured error logging
+export async function fetchWithRetry(
   url: string,
   init: RequestInit = {},
-  maxRetries = 2
+  optionsOrMaxRetries: number | FetchRetryOptions = 2
 ): Promise<Response> {
+  const opts: FetchRetryOptions =
+    typeof optionsOrMaxRetries === 'number' ? { maxRetries: optionsOrMaxRetries } : optionsOrMaxRetries;
+  const maxRetries = Math.max(0, Math.min(5, opts.maxRetries ?? 2));
+  const backoffBaseMs = Math.max(1, Math.min(10_000, opts.backoffBaseMs ?? 400));
+  const timeoutMs = Math.max(200, Math.min(30_000, opts.timeoutMs ?? 12_000));
+
   let attempt = 0;
   let lastError: unknown;
   while (attempt <= maxRetries) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 12_000);
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const res = await fetch(url, { ...init, signal: controller.signal });
         if (res.status === 429 || res.status >= 500) {
+          const kind: ProviderErrorKind = res.status === 429 ? 'rate_limit' : 'http_error';
           if (attempt < maxRetries) {
-            await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
+            if (opts.providerId) {
+              logProviderError({
+                providerId: opts.providerId,
+                operation: opts.operation || 'fetch',
+                errorKind: kind,
+                httpStatus: res.status,
+                message: `HTTP ${res.status}; retrying attempt ${attempt + 1}/${maxRetries}`,
+                retryCount: attempt + 1,
+              });
+            }
+            await new Promise((r) => setTimeout(r, backoffBaseMs * 2 ** attempt));
             attempt++;
             continue;
           }
+          if (opts.providerId) {
+            logProviderError({
+              providerId: opts.providerId,
+              operation: opts.operation || 'fetch',
+              errorKind: kind,
+              httpStatus: res.status,
+              message: `HTTP ${res.status} after ${attempt} retries`,
+              retryCount: attempt,
+            });
+          }
+        } else if ((res.status === 401 || res.status === 403) && opts.providerId) {
+          logProviderError({
+            providerId: opts.providerId,
+            operation: opts.operation || 'fetch',
+            errorKind: 'auth_failure',
+            httpStatus: res.status,
+            message: `Authentication/authorization failed (HTTP ${res.status})`,
+            retryCount: attempt,
+          });
+        } else if (!res.ok && opts.providerId) {
+          logProviderError({
+            providerId: opts.providerId,
+            operation: opts.operation || 'fetch',
+            errorKind: 'http_error',
+            httpStatus: res.status,
+            message: `Upstream returned HTTP ${res.status}`,
+            retryCount: attempt,
+          });
         }
         return res;
       } finally {
@@ -76,11 +178,32 @@ async function fetchWithRetry(
       }
     } catch (err) {
       lastError = err;
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const kind: ProviderErrorKind = isTimeout ? 'timeout' : 'network_error';
       if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
+        if (opts.providerId) {
+          logProviderError({
+            providerId: opts.providerId,
+            operation: opts.operation || 'fetch',
+            errorKind: kind,
+            message: `${err instanceof Error ? err.message : 'Network error'}; retrying attempt ${attempt + 1}/${maxRetries}`,
+            retryCount: attempt + 1,
+          });
+        }
+        await new Promise((r) => setTimeout(r, backoffBaseMs * 2 ** attempt));
         attempt++;
         continue;
       }
+      if (opts.providerId) {
+        logProviderError({
+          providerId: opts.providerId,
+          operation: opts.operation || 'fetch',
+          errorKind: kind,
+          message: `${err instanceof Error ? err.message : 'Network error'} after ${attempt} retries`,
+          retryCount: attempt,
+        });
+      }
+      break;
     }
   }
   throw lastError instanceof Error ? lastError : new Error('Upstream network request failed.');
@@ -161,12 +284,20 @@ export function upsertHistoricalMatch(input: {
   sourceType: 'provider' | 'imported' | 'manual' | 'demo';
   providerId?: string | null;
   externalEventId?: string | null;
+  observedAt?: string | null;
+  verificationStatus?: string | null;
 }): { id: string; action: 'inserted' | 'updated' | 'skipped' } {
   const sport = input.sportId.toLowerCase() === 'ice-hockey' ? 'hockey' : input.sportId.toLowerCase();
   const homeNorm = normalizeName(input.homeTeam);
   const awayNorm = normalizeName(input.awayTeam);
   const kickoffIso = new Date(input.kickoffAt).toISOString();
   const matchDate = kickoffIso.slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const observedIso =
+    input.observedAt && !Number.isNaN(Date.parse(input.observedAt))
+      ? new Date(input.observedAt).toISOString()
+      : nowIso;
+  const relStatus = input.verificationStatus || mapReliabilityStatus(input.sourceType);
 
   const existing = db
     .prepare(
@@ -205,6 +336,7 @@ export function upsertHistoricalMatch(input: {
           venue = COALESCE(?, venue),
           home_rank = COALESCE(?, home_rank),
           away_rank = COALESCE(?, away_rank),
+          observed_at = ?,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(
@@ -217,21 +349,21 @@ export function upsertHistoricalMatch(input: {
       input.venue ?? null,
       input.homeRank ?? null,
       input.awayRank ?? null,
+      observedIso,
       existing.id
     );
     return { id: existing.id, action: 'updated' };
   }
 
   const id = randomUUID();
-  const relStatus = mapReliabilityStatus(input.sourceType);
   db.prepare(`
     INSERT INTO historical_matches(
       id, sport_id, league_name, country, season, round, kickoff_at, match_date,
       home_team, away_team, home_team_norm, away_team_norm, status,
       home_score, away_score, ht_home_score, ht_away_score, period_scores_json,
       venue, home_rank, away_rank, injuries_json, source_type, provider_id, external_event_id,
-      data_type, reliability_status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      data_type, reliability_status, observed_at, imported_at, event_time, provenance, verification_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     sport,
@@ -259,6 +391,11 @@ export function upsertHistoricalMatch(input: {
     input.providerId ?? null,
     input.externalEventId ? safeText(input.externalEventId, 120) : null,
     input.status === 'finished' ? 'match_result' : 'fixture_schedule',
+    relStatus,
+    observedIso,
+    nowIso,
+    kickoffIso,
+    input.sourceType,
     relStatus
   );
   return { id, action: 'inserted' };
@@ -277,11 +414,15 @@ export function upsertOddsWithSnapshot(input: {
   capturedAt: string;
   sourceType: 'provider' | 'imported' | 'manual' | 'demo';
   providerId?: string | null;
+  externalId?: string | null;
+  eventTime?: string | null;
+  verificationStatus?: string | null;
 }): { historicalOddsId: string; snapshotsInserted: number; snapshotsSkipped: number } {
   const { id: bookmakerId, isCrystalbet } = ensureBookmaker(input.bookmakerName);
   const market = safeText(input.marketType, 40) || '1X2';
   const line = safeText(input.line ?? '', 30);
   const capturedIso = new Date(input.capturedAt).toISOString();
+  const importedIso = new Date().toISOString();
 
   let existing = db
     .prepare(
@@ -290,7 +431,7 @@ export function upsertOddsWithSnapshot(input: {
     .get(input.matchId, bookmakerId, input.oddsPhase, market, line) as Record<string, unknown> | undefined;
 
   let historicalOddsId: string;
-  const relStatus = mapReliabilityStatus(input.sourceType);
+  const relStatus = input.verificationStatus || mapReliabilityStatus(input.sourceType);
   const dataType = isCrystalbet === 1
     ? `crystalbet_${input.oddsPhase}_${input.snapshotType}`
     : `benchmark_${input.oddsPhase}_${input.snapshotType}`;
@@ -304,8 +445,9 @@ export function upsertOddsWithSnapshot(input: {
         opening_home, opening_draw, opening_away,
         current_home, current_draw, current_away,
         closing_home, closing_draw, closing_away,
-        opening_at, closing_at, source_type, provider_id, data_type, reliability_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        opening_at, closing_at, source_type, provider_id, data_type, reliability_status,
+        external_id, observed_at, imported_at, event_time, provenance, verification_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       historicalOddsId,
       input.matchId,
@@ -328,6 +470,12 @@ export function upsertOddsWithSnapshot(input: {
       input.sourceType,
       input.providerId ?? null,
       isCrystalbet === 1 ? `crystalbet_${input.oddsPhase}` : `benchmark_${input.oddsPhase}`,
+      relStatus,
+      input.externalId ? safeText(input.externalId, 120) : null,
+      capturedIso,
+      importedIso,
+      input.eventTime && !Number.isNaN(Date.parse(input.eventTime)) ? new Date(input.eventTime).toISOString() : null,
+      input.sourceType,
       relStatus
     );
   } else {
@@ -384,6 +532,7 @@ export function upsertOddsWithSnapshot(input: {
           closing_draw = CASE WHEN ? THEN COALESCE(?, closing_draw) ELSE closing_draw END,
           closing_away = CASE WHEN ? THEN COALESCE(?, closing_away) ELSE closing_away END,
           closing_at = CASE WHEN ? THEN ? ELSE closing_at END,
+          observed_at = CASE WHEN observed_at IS NULL OR ? >= observed_at THEN ? ELSE observed_at END,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(
@@ -405,6 +554,8 @@ export function upsertOddsWithSnapshot(input: {
       updateClosing ? 1 : 0,
       input.awayOdds ?? null,
       updateClosing ? 1 : 0,
+      capturedIso,
+      capturedIso,
       capturedIso,
       historicalOddsId
     );
@@ -1379,10 +1530,441 @@ const crystalbetConnector: ProviderAdapter = {
   },
 };
 
+// 6. BALLDONTLIE Official Basketball API v1 Adapter
+const balldontlieBasketballAdapter: ProviderAdapter = {
+  id: 'balldontlie-basketball',
+  async checkHealth(): Promise<ProviderHealthResult> {
+    const checkedAt = new Date().toISOString();
+    const apiKey = process.env.BALLDONTLIE_API_KEY?.trim();
+    if (!apiKey) {
+      recordProviderStatus(this.id, {
+        healthStatus: 'unconfigured',
+        configured: 0,
+        lastCheckAt: checkedAt,
+        lastError: null,
+      });
+      return {
+        providerId: this.id,
+        configured: false,
+        healthStatus: 'unconfigured',
+        message: 'Set BALLDONTLIE_API_KEY on server to activate official BALLDONTLIE Basketball API v1.',
+        checkedAt,
+      };
+    }
+    try {
+      const res = await fetchWithRetry(
+        'https://api.balldontlie.io/v1/teams?per_page=1',
+        { headers: { Authorization: apiKey } },
+        { providerId: this.id, operation: 'health_check', maxRetries: 1 }
+      );
+      const ok = res.ok;
+      recordProviderStatus(this.id, {
+        healthStatus: ok ? 'healthy' : 'error',
+        configured: 1,
+        lastCheckAt: checkedAt,
+        lastError: ok ? null : `HTTP ${res.status}`,
+      });
+      return {
+        providerId: this.id,
+        configured: true,
+        healthStatus: ok ? 'healthy' : 'error',
+        message: ok
+          ? 'BALLDONTLIE Basketball API v1 authenticated and healthy.'
+          : `BALLDONTLIE returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'Network error');
+      recordProviderStatus(this.id, { healthStatus: 'error', configured: 1, lastCheckAt: checkedAt, lastError: msg });
+      return { providerId: this.id, configured: true, healthStatus: 'error', message: msg, checkedAt };
+    }
+  },
+  async sync(options = {}): Promise<ProviderSyncResult> {
+    const started = Date.now();
+    const apiKey = process.env.BALLDONTLIE_API_KEY?.trim();
+    if (!apiKey) {
+      return {
+        providerId: this.id,
+        status: 'failed',
+        rowsTotal: 0,
+        rowsImported: 0,
+        rowsUpdated: 0,
+        rowsSkipped: 0,
+        errors: ['BALLDONTLIE_API_KEY is not configured on the server.'],
+        message: 'Provider not configured.',
+        durationMs: Date.now() - started,
+      };
+    }
+    const rl = checkRateLimit(this.id, 30);
+    if (!rl.allowed) {
+      logProviderError({
+        providerId: this.id,
+        operation: 'sync',
+        errorKind: 'rate_limit',
+        message: 'Local rate limit reached (30 req/min).',
+      });
+      return {
+        providerId: this.id,
+        status: 'failed',
+        rowsTotal: 0,
+        rowsImported: 0,
+        rowsUpdated: 0,
+        rowsSkipped: 0,
+        errors: ['Rate limit reached (30 req/min).'],
+        message: 'Rate limited.',
+        durationMs: Date.now() - started,
+      };
+    }
+
+    const season = /^\d{4}$/.test(options.season || '') ? options.season! : '2024';
+    let rowsImported = 0;
+    let rowsUpdated = 0;
+    let rowsSkipped = 0;
+    try {
+      const res = await fetchWithRetry(
+        `https://api.balldontlie.io/v1/games?seasons[]=${encodeURIComponent(season)}&per_page=100`,
+        { headers: { Authorization: apiKey } },
+        { providerId: this.id, operation: 'sync', maxRetries: 2 }
+      );
+      if (!res.ok) throw new Error(`BALLDONTLIE HTTP ${res.status}`);
+      const payload = (await res.json()) as {
+        data?: Array<{
+          id?: number;
+          date?: string;
+          datetime?: string;
+          season?: number;
+          status?: string;
+          postseason?: boolean;
+          home_team_score?: number | null;
+          visitor_team_score?: number | null;
+          home_team?: { full_name?: string; name?: string };
+          visitor_team?: { full_name?: string; name?: string };
+        }>;
+      };
+      const games = Array.isArray(payload.data) ? payload.data : [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const g of games) {
+          const home = g.home_team?.full_name || g.home_team?.name;
+          const away = g.visitor_team?.full_name || g.visitor_team?.name;
+          const rawDate = g.datetime || g.date;
+          if (!home || !away || !rawDate || Number.isNaN(Date.parse(rawDate))) {
+            rowsSkipped++;
+            continue;
+          }
+          const stLower = String(g.status || '').toLowerCase();
+          const hasFinal =
+            stLower.includes('final') &&
+            typeof g.home_team_score === 'number' &&
+            typeof g.visitor_team_score === 'number';
+          const r = upsertHistoricalMatch({
+            sportId: 'basketball',
+            leagueName: 'NBA',
+            country: 'USA',
+            season: g.season ? String(g.season) : season,
+            round: g.postseason ? 'Playoffs' : 'Regular Season',
+            kickoffAt: rawDate,
+            homeTeam: home,
+            awayTeam: away,
+            status: hasFinal ? 'finished' : stLower.includes('qtr') || stLower.includes('half') ? 'live' : 'prematch',
+            homeScore: hasFinal ? g.home_team_score : null,
+            awayScore: hasFinal ? g.visitor_team_score : null,
+            sourceType: 'provider',
+            providerId: this.id,
+            externalEventId: g.id ? String(g.id) : null,
+          });
+          if (r.action === 'inserted') rowsImported++;
+          else if (r.action === 'updated') rowsUpdated++;
+          else rowsSkipped++;
+        }
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      }
+
+      const now = new Date().toISOString();
+      recordProviderStatus(this.id, {
+        healthStatus: 'healthy',
+        configured: 1,
+        lastSyncAt: now,
+        lastSuccessAt: now,
+        lastError: null,
+        recordsDelta: rowsImported,
+        rateLimitRemaining: rl.remaining,
+        coverageSummary: `NBA ${season} synced (${rowsImported} new, ${rowsUpdated} updated)`,
+      });
+      return {
+        providerId: this.id,
+        status: 'completed',
+        rowsTotal: games.length,
+        rowsImported,
+        rowsUpdated,
+        rowsSkipped,
+        errors: [],
+        message: `Synced ${rowsImported} new and ${rowsUpdated} updated NBA games from BALLDONTLIE.`,
+        durationMs: Date.now() - started,
+      };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'Sync failed');
+      recordProviderStatus(this.id, {
+        healthStatus: 'error',
+        configured: 1,
+        lastSyncAt: new Date().toISOString(),
+        lastError: msg,
+        rateLimitRemaining: rl.remaining,
+      });
+      return {
+        providerId: this.id,
+        status: 'failed',
+        rowsTotal: 0,
+        rowsImported,
+        rowsUpdated,
+        rowsSkipped,
+        errors: [msg],
+        message: msg,
+        durationMs: Date.now() - started,
+      };
+    }
+  },
+};
+
+// 7. Tennis Authorized HTTPS Partner Feed Adapter (Zero scraping / zero unverified endpoints)
+const tennisAuthorizedFeedAdapter: ProviderAdapter = {
+  id: 'tennis-authorized-feed',
+  async checkHealth(): Promise<ProviderHealthResult> {
+    const checkedAt = new Date().toISOString();
+    const feedUrl = process.env.TENNIS_FEED_URL?.trim();
+    if (!feedUrl) {
+      const note =
+        'No public Tennis API configured. Configure an authorized HTTPS TENNIS_FEED_URL (+ TENNIS_API_KEY) or import verified Tennis CSV/Excel history.';
+      recordProviderStatus(this.id, {
+        healthStatus: 'unconfigured',
+        configured: 0,
+        lastCheckAt: checkedAt,
+        lastError: null,
+        coverageSummary: note,
+      });
+      return {
+        providerId: this.id,
+        configured: false,
+        healthStatus: 'unconfigured',
+        message: note,
+        checkedAt,
+      };
+    }
+    if (!isSafePartnerHttpsUrl(feedUrl)) {
+      const errMsg = 'TENNIS_FEED_URL rejected: must be a public HTTPS URL.';
+      logProviderError({
+        providerId: this.id,
+        operation: 'health_check',
+        errorKind: 'validation_error',
+        message: errMsg,
+      });
+      recordProviderStatus(this.id, { healthStatus: 'error', configured: 0, lastCheckAt: checkedAt, lastError: errMsg });
+      return { providerId: this.id, configured: false, healthStatus: 'error', message: errMsg, checkedAt };
+    }
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (process.env.TENNIS_API_KEY?.trim()) {
+        headers.Authorization = `Bearer ${process.env.TENNIS_API_KEY.trim()}`;
+      }
+      const res = await fetchWithRetry(
+        feedUrl,
+        { method: 'HEAD', headers },
+        { providerId: this.id, operation: 'health_check', maxRetries: 1 }
+      );
+      const ok = res.ok || res.status === 405;
+      recordProviderStatus(this.id, {
+        healthStatus: ok ? 'healthy' : 'error',
+        configured: 1,
+        lastCheckAt: checkedAt,
+        lastError: ok ? null : `HTTP ${res.status}`,
+      });
+      return {
+        providerId: this.id,
+        configured: true,
+        healthStatus: ok ? 'healthy' : 'error',
+        message: ok ? 'Authorized Tennis feed endpoint reachable.' : `Tennis feed returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'Feed unreachable');
+      recordProviderStatus(this.id, { healthStatus: 'error', configured: 1, lastCheckAt: checkedAt, lastError: msg });
+      return { providerId: this.id, configured: true, healthStatus: 'error', message: msg, checkedAt };
+    }
+  },
+  async sync(): Promise<ProviderSyncResult> {
+    const started = Date.now();
+    const feedUrl = process.env.TENNIS_FEED_URL?.trim();
+    if (!feedUrl) {
+      const msg = 'TENNIS_FEED_URL is not configured. Use CSV/Excel import or configure an authorized HTTPS feed.';
+      recordProviderStatus(this.id, {
+        healthStatus: 'unconfigured',
+        configured: 0,
+        lastSyncAt: new Date().toISOString(),
+        lastError: null,
+        coverageSummary: msg,
+      });
+      return {
+        providerId: this.id,
+        status: 'failed',
+        rowsTotal: 0,
+        rowsImported: 0,
+        rowsUpdated: 0,
+        rowsSkipped: 0,
+        errors: [msg],
+        message: msg,
+        durationMs: Date.now() - started,
+      };
+    }
+    if (!isSafePartnerHttpsUrl(feedUrl)) {
+      const errMsg = 'TENNIS_FEED_URL rejected: must be a public HTTPS URL.';
+      logProviderError({
+        providerId: this.id,
+        operation: 'sync',
+        errorKind: 'validation_error',
+        message: errMsg,
+      });
+      return {
+        providerId: this.id,
+        status: 'failed',
+        rowsTotal: 0,
+        rowsImported: 0,
+        rowsUpdated: 0,
+        rowsSkipped: 0,
+        errors: [errMsg],
+        message: 'Invalid feed URL.',
+        durationMs: Date.now() - started,
+      };
+    }
+
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (process.env.TENNIS_API_KEY?.trim()) {
+      headers.Authorization = `Bearer ${process.env.TENNIS_API_KEY.trim()}`;
+    }
+    let rowsImported = 0;
+    let rowsUpdated = 0;
+    let rowsSkipped = 0;
+    try {
+      const res = await fetchWithRetry(
+        feedUrl,
+        { headers },
+        { providerId: this.id, operation: 'sync', maxRetries: 2 }
+      );
+      if (!res.ok) throw new Error(`Authorized Tennis feed HTTP ${res.status}`);
+      const payload = (await res.json()) as {
+        matches?: Array<{
+          externalId?: string;
+          tournament?: string;
+          round?: string;
+          kickoffAt?: string;
+          homePlayer?: string;
+          awayPlayer?: string;
+          status?: 'prematch' | 'live' | 'finished' | 'postponed' | 'cancelled';
+          homeSets?: number | null;
+          awaySets?: number | null;
+          periodScores?: string | null;
+          homeOdds?: number | null;
+          awayOdds?: number | null;
+          bookmaker?: string;
+          capturedAt?: string;
+        }>;
+      };
+      const matches = Array.isArray(payload.matches) ? payload.matches : [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const m of matches) {
+          if (!m.homePlayer || !m.awayPlayer || !m.kickoffAt || Number.isNaN(Date.parse(m.kickoffAt))) {
+            rowsSkipped++;
+            continue;
+          }
+          const r = upsertHistoricalMatch({
+            sportId: 'tennis',
+            leagueName: m.tournament || 'Authorized Tennis Feed',
+            round: m.round ?? null,
+            kickoffAt: m.kickoffAt,
+            homeTeam: m.homePlayer,
+            awayTeam: m.awayPlayer,
+            status: m.status || 'prematch',
+            homeScore: m.homeSets ?? null,
+            awayScore: m.awaySets ?? null,
+            periodScoresJson: m.periodScores ?? null,
+            sourceType: 'provider',
+            providerId: this.id,
+            externalEventId: m.externalId ?? null,
+          });
+          if (r.action === 'inserted') rowsImported++;
+          else if (r.action === 'updated') rowsUpdated++;
+          else rowsSkipped++;
+
+          if (typeof m.homeOdds === 'number' && m.homeOdds > 1 && typeof m.awayOdds === 'number' && m.awayOdds > 1) {
+            upsertOddsWithSnapshot({
+              matchId: r.id,
+              bookmakerName: m.bookmaker || 'Partner Feed',
+              oddsPhase: m.status === 'live' ? 'live' : 'prematch',
+              snapshotType: m.status === 'finished' ? 'closing' : 'update',
+              marketType: 'ML',
+              homeOdds: m.homeOdds,
+              awayOdds: m.awayOdds,
+              capturedAt: m.capturedAt || new Date().toISOString(),
+              sourceType: 'provider',
+              providerId: this.id,
+              eventTime: m.kickoffAt,
+            });
+          }
+        }
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      }
+
+      const now = new Date().toISOString();
+      recordProviderStatus(this.id, {
+        healthStatus: 'healthy',
+        configured: 1,
+        lastSyncAt: now,
+        lastSuccessAt: now,
+        lastError: null,
+        recordsDelta: rowsImported,
+        coverageSummary: `Tennis feed synced (${rowsImported} new, ${rowsUpdated} updated)`,
+      });
+      return {
+        providerId: this.id,
+        status: 'completed',
+        rowsTotal: matches.length,
+        rowsImported,
+        rowsUpdated,
+        rowsSkipped,
+        errors: [],
+        message: `Synced ${rowsImported} new and ${rowsUpdated} updated Tennis matches.`,
+        durationMs: Date.now() - started,
+      };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'Feed sync failed');
+      recordProviderStatus(this.id, { healthStatus: 'error', configured: 1, lastSyncAt: new Date().toISOString(), lastError: msg });
+      return {
+        providerId: this.id,
+        status: 'failed',
+        rowsTotal: 0,
+        rowsImported,
+        rowsUpdated,
+        rowsSkipped,
+        errors: [msg],
+        message: msg,
+        durationMs: Date.now() - started,
+      };
+    }
+  },
+};
+
 export const PROVIDER_ADAPTERS: Record<string, ProviderAdapter> = {
   'openliga-db': openLigaAdapter,
   'football-data-org': footballDataAdapter,
   'the-odds-api': theOddsApiAdapter,
   'api-sports': apiSportsAdapter,
   'crystalbet-connector': crystalbetConnector,
+  'balldontlie-basketball': balldontlieBasketballAdapter,
+  'tennis-authorized-feed': tennisAuthorizedFeedAdapter,
 };

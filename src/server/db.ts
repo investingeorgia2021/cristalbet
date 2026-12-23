@@ -66,6 +66,21 @@ export function getAdminAuthStatus(): {
   return { mode: 'unclaimed', configured: false };
 }
 
+export function isAuthorizedAdmin(req: Request): boolean {
+  const rawAuth = req.header('authorization') ?? '';
+  const bearerMatch = /^Bearer\s+(\S+)$/i.exec(rawAuth.trim());
+  const supplied = bearerMatch ? bearerMatch[1].trim() : '';
+  if (!supplied) return false;
+  const envToken = process.env.SPORTS_ADMIN_TOKEN?.trim();
+  if (envToken) {
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(envToken);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+  const row = db.prepare('SELECT id FROM admin_auth WHERE id = 1').get() as { id: number } | undefined;
+  return Boolean(row && isSessionValid(supplied));
+}
+
 export function requireAdmin(req: Request, res: Response, next: () => void) {
   const rawAuth = req.header('authorization') ?? '';
   const bearerMatch = /^Bearer\s+(\S+)$/i.exec(rawAuth.trim());

@@ -1053,7 +1053,9 @@ interface MonitoringSnapshot {
     authFailures: number;
     apiErrors: number;
     validationErrors: number;
-  };
+    redisTimeouts?: number;
+    redisAuthFailures?: number;
+  } | null;
   driftEvents: Array<{
     id: string;
     sport_id: string;
@@ -1080,7 +1082,7 @@ interface MonitoringSnapshot {
   }>;
 }
 
-export function MonitoringSection() {
+export function MonitoringSection({ adminToken }: { adminToken?: string }) {
   const [snap, setSnap] = useState<MonitoringSnapshot | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -1089,7 +1091,9 @@ export function MonitoringSection() {
     setBusy(true);
     setError('');
     try {
-      const res = await fetch('/api/historical/monitoring');
+      const headers: Record<string, string> = {};
+      if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
+      const res = await fetch('/api/historical/monitoring', { headers });
       if (!res.ok) throw new Error(`Monitoring API returned ${res.status}`);
       setSnap(await res.json());
     } catch (err) {
@@ -1097,7 +1101,7 @@ export function MonitoringSection() {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [adminToken]);
 
   useEffect(() => {
     void load();
@@ -1187,10 +1191,14 @@ export function MonitoringSection() {
         <div className="rounded-2xl bg-[#080E1C] border border-slate-800/90 p-4">
           <div className="text-[11px] text-slate-400">Quarantine &amp; Security</div>
           <div className="font-mono-num font-bold text-base text-amber-300 mt-1.5">
-            Q:{snap.quarantinedRecords} · 429:{snap.securityEvents.rateLimitEvents} · 401:{snap.securityEvents.authFailures}
+            {snap.securityEvents
+              ? `Q:${snap.quarantinedRecords} · 429:${snap.securityEvents.rateLimitEvents} · 401:${snap.securityEvents.authFailures}`
+              : `Q:${snap.quarantinedRecords} · Admin Only`}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            API Errors: {snap.securityEvents.apiErrors} · Hashed IP logs
+            {snap.securityEvents
+              ? `API Err:${snap.securityEvents.apiErrors} · Redis TO:${snap.securityEvents.redisTimeouts ?? 0} · Auth:${snap.securityEvents.redisAuthFailures ?? 0}`
+              : 'Unlock admin to view security counters'}
           </div>
         </div>
       </div>

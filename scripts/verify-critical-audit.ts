@@ -42,13 +42,13 @@ async function main() {
     Authorization: `Bearer ${process.env.SPORTS_ADMIN_TOKEN}`,
   };
 
-  console.log('A) Migration idempotency (v1 -> v7)...');
+  console.log('A) Migration idempotency (v1 -> v11)...');
   const mig1 = runMigrations();
   const mig2 = runMigrations();
-  assert.equal(mig1.currentVersion, 7, 'Expected schema version 7');
+  assert.equal(mig1.currentVersion, 11, 'Expected schema version 11');
   assert.equal(mig2.applied.length, 0, 'Second migration run must apply 0 migrations');
-  assert.equal(getAppliedMigrations().length, 7);
-  console.log('   PASS: Migrations v1..v7 idempotent.');
+  assert.equal(getAppliedMigrations().length, 11);
+  console.log('   PASS: Migrations v1..v11 idempotent.');
 
   // Helper to insert matches
   const insertMatch = db.prepare(`

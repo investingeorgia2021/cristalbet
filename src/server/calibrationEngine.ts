@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { db } from './db.ts';
 import { computeExpectedCalibrationError } from './sportModels.ts';
 
-export const MIN_CALIBRATION_SAMPLES = 40;
+export const MIN_CALIBRATION_TRAIN = 40;
+export const MIN_CALIBRATION_VAL = 20;
 export const MIN_CALIBRATION_HOLDOUT = 20;
+export const CALIBRATION_IMPROVEMENT_THRESHOLD = 0.001;
 
 export type CalibrationMethod = 'platt' | 'isotonic' | 'beta';
 
@@ -50,7 +52,7 @@ function logit(p: number): number {
   return Math.log(c / (1 - c));
 }
 
-// Platt Scaling: sigmoid(a * logit(p) + b), fitted via L2-regularized gradient descent strictly on past calibration data
+// Platt Scaling: sigmoid(a * logit(p) + b), fitted strictly on Calibration Train
 export function fitPlattScaler(points: CalibrationPoint[]): PlattParams {
   let a = 1.0;
   let b = 0.0;
@@ -78,7 +80,7 @@ export function fitPlattScaler(points: CalibrationPoint[]): PlattParams {
   };
 }
 
-// Isotonic Regression via Pool Adjacent Violators Algorithm (PAVA) — strictly monotonic non-decreasing step function
+// Isotonic Regression via Pool Adjacent Violators Algorithm (PAVA) — strictly monotonic non-decreasing
 export function fitIsotonicCalibrator(points: CalibrationPoint[]): IsotonicParams {
   const sorted = [...points].sort((x, y) => x.prob - y.prob);
   const blocks: Array<{ sumY: number; count: number; maxX: number; minX: number }> = [];
@@ -108,7 +110,7 @@ export function fitIsotonicCalibrator(points: CalibrationPoint[]): IsotonicParam
   };
 }
 
-// Beta Calibration: sigmoid(a * ln(p) - b * ln(1-p) + c), fitted via L2-regularized gradient descent
+// Beta Calibration: sigmoid(a * ln(p) - b * ln(1-p) + c), fitted strictly on Calibration Train
 export function fitBetaCalibrator(points: CalibrationPoint[]): BetaParams {
   let a = 1.0;
   let b = 1.0;
@@ -170,7 +172,13 @@ export function applyCalibrator(params: CalibratorParams, rawProb: number): numb
 
 export function evaluateBinaryCalibration(points: CalibrationPoint[]) {
   if (points.length === 0) {
-    return { sampleSize: 0, logLoss: null, brier: null, ece: null, curve: [] as Array<{ bin: string; predictedPct: number; observedPct: number; count: number }> };
+    return {
+      sampleSize: 0,
+      logLoss: null,
+      brier: null,
+      ece: null,
+      curve: [] as Array<{ bin: string; predictedPct: number; observedPct: number; count: number }>,
+    };
   }
   let ll = 0;
   let brier = 0;
@@ -206,77 +214,107 @@ export function evaluateBinaryCalibration(points: CalibrationPoint[]) {
   };
 }
 
-// Strict past-only calibration fitting & independent holdout comparison (never fits on holdout/test!)
+// H2: Strict 3-way chronological split:
+//   1. Fit parameters ONLY on calibrationTrainSlice
+//   2. Select best method & auto-activation decision ONLY on validationSlice
+//   3. Evaluate Final Holdout strictly for reporting (ZERO influence on method, parameters, or threshold!)
 export function evaluateAndCompareCalibrators(params: {
   sportId: string;
   marketType?: string;
-  calibrationSlice: CalibrationPoint[];
+  calibrationTrainSlice: CalibrationPoint[];
+  validationSlice: CalibrationPoint[];
   holdoutSlice: CalibrationPoint[];
   persistBest?: boolean;
 }) {
   const marketType = params.marketType || '1X2';
-  const calN = params.calibrationSlice.length;
+  const trainN = params.calibrationTrainSlice.length;
+  const valN = params.validationSlice.length;
   const holdN = params.holdoutSlice.length;
 
-  if (calN < MIN_CALIBRATION_SAMPLES || holdN < MIN_CALIBRATION_HOLDOUT) {
+  if (trainN < MIN_CALIBRATION_TRAIN || valN < MIN_CALIBRATION_VAL || holdN < MIN_CALIBRATION_HOLDOUT) {
     return {
       status: 'insufficient_data' as const,
       sportId: params.sportId,
       marketType,
-      calibrationSampleSize: calN,
+      trainSampleSize: trainN,
+      validationSampleSize: valN,
       holdoutSampleSize: holdN,
       autoActivated: false,
+      selectedMethodOnValidation: null as CalibrationMethod | null,
       recommendedMethod: null as CalibrationMethod | null,
+      leakageGuarantee: {
+        fitOn: 'calibration_train',
+        selectedOn: 'validation',
+        reportedOnlyOn: 'final_holdout',
+        holdoutUsedForSelection: false,
+      },
+      validationComparison: null,
+      holdoutReport: null,
       comparison: null,
-      reason: `Insufficient data for reliable calibration (need calibration>=${MIN_CALIBRATION_SAMPLES} and holdout>=${MIN_CALIBRATION_HOLDOUT}; got ${calN}/${holdN}). Calibration remains disabled.`,
+      reason: `Insufficient data for leakage-free 3-way calibration (need train>=${MIN_CALIBRATION_TRAIN}, val>=${MIN_CALIBRATION_VAL}, holdout>=${MIN_CALIBRATION_HOLDOUT}; got ${trainN}/${valN}/${holdN}). Calibration remains disabled.`,
     };
   }
 
-  // Fit ONLY on past calibrationSlice (never touches holdoutSlice!)
-  const platt = fitPlattScaler(params.calibrationSlice);
-  const isotonic = fitIsotonicCalibrator(params.calibrationSlice);
-  const beta = fitBetaCalibrator(params.calibrationSlice);
+  // Step 1: Fit ONLY on calibrationTrainSlice
+  const platt = fitPlattScaler(params.calibrationTrainSlice);
+  const isotonic = fitIsotonicCalibrator(params.calibrationTrainSlice);
+  const beta = fitBetaCalibrator(params.calibrationTrainSlice);
 
-  const rawEval = evaluateBinaryCalibration(params.holdoutSlice);
-  const plattEval = evaluateBinaryCalibration(
-    params.holdoutSlice.map((pt) => ({ prob: applyCalibrator(platt, pt.prob), outcome: pt.outcome }))
+  // Step 2: Evaluate & SELECT strictly on validationSlice
+  const rawVal = evaluateBinaryCalibration(params.validationSlice);
+  const plattVal = evaluateBinaryCalibration(
+    params.validationSlice.map((pt) => ({ prob: applyCalibrator(platt, pt.prob), outcome: pt.outcome }))
   );
-  const isoEval = evaluateBinaryCalibration(
-    params.holdoutSlice.map((pt) => ({ prob: applyCalibrator(isotonic, pt.prob), outcome: pt.outcome }))
+  const isoVal = evaluateBinaryCalibration(
+    params.validationSlice.map((pt) => ({ prob: applyCalibrator(isotonic, pt.prob), outcome: pt.outcome }))
   );
-  const betaEval = evaluateBinaryCalibration(
-    params.holdoutSlice.map((pt) => ({ prob: applyCalibrator(beta, pt.prob), outcome: pt.outcome }))
+  const betaVal = evaluateBinaryCalibration(
+    params.validationSlice.map((pt) => ({ prob: applyCalibrator(beta, pt.prob), outcome: pt.outcome }))
   );
 
   const candidates: Array<{
     method: CalibrationMethod;
     params: CalibratorParams;
-    metrics: typeof plattEval;
+    valMetrics: typeof plattVal;
   }> = [
-    { method: 'platt', params: platt, metrics: plattEval },
-    { method: 'isotonic', params: isotonic, metrics: isoEval },
-    { method: 'beta', params: beta, metrics: betaEval },
+    { method: 'platt', params: platt, valMetrics: plattVal },
+    { method: 'isotonic', params: isotonic, valMetrics: isoVal },
+    { method: 'beta', params: beta, valMetrics: betaVal },
   ];
 
-  // Choose candidate ONLY if it strictly improves holdout Log Loss over uncalibrated by >= 0.001
-  candidates.sort((a, b) => (a.metrics.logLoss ?? Infinity) - (b.metrics.logLoss ?? Infinity));
+  // Method selection & activation threshold evaluated STRICTLY on validationSlice!
+  candidates.sort((a, b) => (a.valMetrics.logLoss ?? Infinity) - (b.valMetrics.logLoss ?? Infinity));
   const best = candidates[0];
-  const improves =
-    rawEval.logLoss !== null &&
-    best.metrics.logLoss !== null &&
-    best.metrics.logLoss < rawEval.logLoss - 0.001;
+  const improvesOnValidation =
+    rawVal.logLoss !== null &&
+    best.valMetrics.logLoss !== null &&
+    best.valMetrics.logLoss < rawVal.logLoss - CALIBRATION_IMPROVEMENT_THRESHOLD;
+
+  // Step 3: Final Holdout reporting ONLY — never alters `best` or `improvesOnValidation`!
+  const rawHold = evaluateBinaryCalibration(params.holdoutSlice);
+  const plattHold = evaluateBinaryCalibration(
+    params.holdoutSlice.map((pt) => ({ prob: applyCalibrator(platt, pt.prob), outcome: pt.outcome }))
+  );
+  const isoHold = evaluateBinaryCalibration(
+    params.holdoutSlice.map((pt) => ({ prob: applyCalibrator(isotonic, pt.prob), outcome: pt.outcome }))
+  );
+  const betaHold = evaluateBinaryCalibration(
+    params.holdoutSlice.map((pt) => ({ prob: applyCalibrator(beta, pt.prob), outcome: pt.outcome }))
+  );
+  const bestHold =
+    best.method === 'platt' ? plattHold : best.method === 'isotonic' ? isoHold : betaHold;
 
   let persistedId: string | null = null;
   if (params.persistBest) {
     persistedId = randomUUID();
-    const status = improves ? 'active' : 'rejected';
-    const reason = improves
-      ? `Activated ${best.method}: independent holdout Log Loss improved ${rawEval.logLoss} -> ${best.metrics.logLoss} (ECE ${rawEval.ece} -> ${best.metrics.ece}).`
-      : `Rejected auto-activation: best calibrator (${best.method}, LL=${best.metrics.logLoss}) did not beat uncalibrated holdout (LL=${rawEval.logLoss}) by >= 0.001.`;
+    const status = improvesOnValidation ? 'active' : 'rejected';
+    const reason = improvesOnValidation
+      ? `Activated ${best.method} (selected strictly on Validation: LL ${rawVal.logLoss} -> ${best.valMetrics.logLoss}, ECE ${rawVal.ece} -> ${best.valMetrics.ece}). Final Holdout report-only: LL ${rawHold.logLoss} -> ${bestHold.logLoss}.`
+      : `Rejected auto-activation: best calibrator on Validation (${best.method}, LL=${best.valMetrics.logLoss}) did not beat uncalibrated Validation (LL=${rawVal.logLoss}) by >= ${CALIBRATION_IMPROVEMENT_THRESHOLD}.`;
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      if (improves) {
+      if (improvesOnValidation) {
         db.prepare(
           "UPDATE probability_calibrators SET is_active = 0, status = 'archived' WHERE sport_id = ? AND market_type = ? AND is_active = 1"
         ).run(params.sportId, marketType);
@@ -284,27 +322,37 @@ export function evaluateAndCompareCalibrators(params: {
       db.prepare(`
         INSERT INTO probability_calibrators(
           id, sport_id, market_type, method, params_json,
-          cal_sample_size, holdout_sample_size,
+          cal_sample_size, val_sample_size, holdout_sample_size,
+          raw_val_log_loss, cal_val_log_loss,
+          raw_val_brier, cal_val_brier,
+          raw_val_ece, cal_val_ece,
           raw_holdout_log_loss, cal_holdout_log_loss,
           raw_holdout_brier, cal_holdout_brier,
           raw_holdout_ece, cal_holdout_ece,
           is_active, status, reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         persistedId,
         params.sportId,
         marketType,
         best.method,
         JSON.stringify(best.params),
-        calN,
+        trainN,
+        valN,
         holdN,
-        rawEval.logLoss,
-        best.metrics.logLoss,
-        rawEval.brier,
-        best.metrics.brier,
-        rawEval.ece,
-        best.metrics.ece,
-        improves ? 1 : 0,
+        rawVal.logLoss,
+        best.valMetrics.logLoss,
+        rawVal.brier,
+        best.valMetrics.brier,
+        rawVal.ece,
+        best.valMetrics.ece,
+        rawHold.logLoss,
+        bestHold.logLoss,
+        rawHold.brier,
+        bestHold.brier,
+        rawHold.ece,
+        bestHold.ece,
+        improvesOnValidation ? 1 : 0,
         status,
         reason
       );
@@ -319,20 +367,42 @@ export function evaluateAndCompareCalibrators(params: {
     status: 'ok' as const,
     sportId: params.sportId,
     marketType,
-    calibrationSampleSize: calN,
+    trainSampleSize: trainN,
+    validationSampleSize: valN,
     holdoutSampleSize: holdN,
-    autoActivated: improves,
-    recommendedMethod: improves ? best.method : null,
+    autoActivated: improvesOnValidation,
+    selectedMethodOnValidation: best.method,
+    recommendedMethod: improvesOnValidation ? best.method : null,
     persistedId,
-    comparison: {
-      uncalibrated: rawEval,
-      platt: plattEval,
-      isotonic: isoEval,
-      beta: betaEval,
+    leakageGuarantee: {
+      fitOn: 'calibration_train',
+      selectedOn: 'validation',
+      reportedOnlyOn: 'final_holdout',
+      holdoutUsedForSelection: false,
     },
-    reason: improves
-      ? `${best.method} improved independent holdout Log Loss (${rawEval.logLoss} -> ${best.metrics.logLoss}).`
-      : `Uncalibrated probabilities retained (best ${best.method} LL=${best.metrics.logLoss} vs raw ${rawEval.logLoss}).`,
+    validationComparison: {
+      uncalibrated: rawVal,
+      platt: plattVal,
+      isotonic: isoVal,
+      beta: betaVal,
+    },
+    holdoutReport: {
+      uncalibrated: rawHold,
+      platt: plattHold,
+      isotonic: isoHold,
+      beta: betaHold,
+      selectedMethodHoldout: bestHold,
+    },
+    // Alias kept clearly labeled as final holdout report
+    comparison: {
+      uncalibrated: rawHold,
+      platt: plattHold,
+      isotonic: isoHold,
+      beta: betaHold,
+    },
+    reason: improvesOnValidation
+      ? `${best.method} selected strictly on Validation (LL ${rawVal.logLoss} -> ${best.valMetrics.logLoss}). Final Holdout (report-only): LL ${rawHold.logLoss} -> ${bestHold.logLoss}.`
+      : `Uncalibrated probabilities retained (best on Validation ${best.method} LL=${best.valMetrics.logLoss} vs raw ${rawVal.logLoss}).`,
   };
 }
 
@@ -352,7 +422,10 @@ export function getActiveCalibrator(sportId: string, marketType = '1X2') {
     method: String(row.method) as CalibrationMethod,
     params: JSON.parse(String(row.params_json)) as CalibratorParams,
     calSampleSize: Number(row.cal_sample_size),
+    valSampleSize: Number(row.val_sample_size ?? 0),
     holdoutSampleSize: Number(row.holdout_sample_size),
+    rawValLogLoss: row.raw_val_log_loss !== null && row.raw_val_log_loss !== undefined ? Number(row.raw_val_log_loss) : null,
+    calValLogLoss: row.cal_val_log_loss !== null && row.cal_val_log_loss !== undefined ? Number(row.cal_val_log_loss) : null,
     rawHoldoutLogLoss: row.raw_holdout_log_loss !== null ? Number(row.raw_holdout_log_loss) : null,
     calHoldoutLogLoss: row.cal_holdout_log_loss !== null ? Number(row.cal_holdout_log_loss) : null,
     rawHoldoutEce: row.raw_holdout_ece !== null ? Number(row.raw_holdout_ece) : null,

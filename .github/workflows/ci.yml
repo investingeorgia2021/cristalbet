@@ -24,5 +24,13 @@ jobs:
         run: npx tsx scripts/verify-critical-audit.ts
       - name: Hardening suite verification (isolated SQLite)
         run: npx tsx scripts/verify-hardening-suite.ts
+      - name: Critical audit H1-H7 fixes verification (isolated SQLite)
+        run: npx tsx scripts/verify-audit-fixes.ts
+      - name: Bet Selection & Intelligence Engine verification (isolated SQLite)
+        run: npx tsx scripts/verify-bet-selection.ts
+      - name: Stage 2 Data Intelligence & Pipeline verification (isolated SQLite)
+        run: npx tsx scripts/verify-stage2-pipeline.ts
+      - name: Stage 3 Predictive Intelligence & Simulation verification (isolated SQLite)
+        run: npx tsx scripts/verify-stage3-engine.ts
       - name: Build
         run: npm run build
