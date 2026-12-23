@@ -1350,7 +1350,8 @@ const DEFAULT_PROVIDERS: Array<{
   },
 ];
 
-export function runMigrations(): { applied: number[]; currentVersion: number } {
+export function runMigrations(options?: { maxVersion?: number }): { applied: number[]; currentVersion: number } {
+  const maxVersion = options?.maxVersion;
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
@@ -1367,6 +1368,7 @@ export function runMigrations(): { applied: number[]; currentVersion: number } {
 
   for (const mig of MIGRATIONS) {
     if (existing.has(mig.version)) continue;
+    if (maxVersion !== undefined && mig.version > maxVersion) continue;
     db.exec('BEGIN IMMEDIATE');
     try {
       db.exec(mig.sql);

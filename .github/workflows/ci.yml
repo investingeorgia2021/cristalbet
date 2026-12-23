@@ -34,5 +34,7 @@ jobs:
         run: npx tsx scripts/verify-stage3-engine.ts
       - name: Stage 3.1 Point-in-Time & Statistical Validation regression suite (isolated SQLite)
         run: npx tsx scripts/verify-stage3-1-regression.ts
+      - name: Stage 3.2 Independent Walk-Forward Validation & Statistical Integrity suite (isolated SQLite)
+        run: npx tsx scripts/verify-stage3-2-regression.ts
       - name: Build
         run: npm run build

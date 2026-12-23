@@ -459,7 +459,7 @@ async function main() {
 
   for (const t of [fbTourn, bbTourn, tnTourn]) {
     assert.equal(t.status, 'completed', `${t.sportId} tournament should complete`);
-    assert.equal(t.evaluationScheme, 'expanding_per_match_walk_forward');
+    assert.equal(t.evaluationScheme, 'independent_expanding_window_walk_forward_cv');
     assert.equal(t.walkForwardFolds, t.foldMetrics.length);
     assert.ok(t.walkForwardFolds >= 2);
     assert.ok(t.candidates.some((c) => c.modelId === 'uniform_prior' && c.isBaseline));
@@ -468,13 +468,13 @@ async function main() {
     // Tournament report NEVER silently deploys to production
     assert.equal(t.ensemble.promoted, false, 'Tournament evaluation must never auto-deploy production model');
     assert.equal(t.ensemble.activeModelDeployed, false);
-    assert.equal(t.ensemble.promotionEligible, t.ensemble.beatsBestSingleOnVal);
+    assert.equal(t.ensemble.promotionEligible, t.ensemble.beatsBestSingleOnVal && t.ensemble.holdoutVerified);
     assert.equal(t.ensemble.weightsSource, 'validation_only_bma_brier_blend');
     assert.ok(t.trainSize >= 40 && t.valSize >= 30 && t.holdoutSize >= 30);
     const wSum = Object.values(t.ensemble.weights).reduce((a, b) => a + b, 0);
     assert.ok(Math.abs(wSum - 1) <= 0.01, `Ensemble weights must sum to ~1, got ${wSum}`);
     console.log(
-      `   [${t.sportId}] n=${t.sampleSize} (${t.trainSize}/${t.valSize}/${t.holdoutSize}) folds=${t.walkForwardFolds} ece=${t.eceMethod} best=${t.bestModel} ensValLL=${t.ensemble.valLogLoss} ensHoldLL=${t.ensemble.holdoutLogLoss} eligible=${t.ensemble.promotionEligible} deployed=${t.ensemble.activeModelDeployed}`
+      `   [${t.sportId}] n=${t.sampleSize} (${t.trainSize}/${t.valSize}/${t.holdoutSize}) folds=${t.walkForwardFolds} ece=${t.eceMethod} best=${t.bestModel} ensValLL=${t.ensemble.valLogLoss} ensHoldLL=${t.ensemble.holdoutLogLoss} holdoutVerified=${t.ensemble.holdoutVerified} eligible=${t.ensemble.promotionEligible} deployed=${t.ensemble.activeModelDeployed}`
     );
   }
 

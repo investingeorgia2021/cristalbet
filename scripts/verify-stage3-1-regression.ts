@@ -341,7 +341,7 @@ async function main() {
   const strongSig = pairedDiffStats(goodA, badB, { useHac: true, minPairs: 20 });
   assert.ok(strongSig.tStat !== null && strongSig.tStat > 5);
   assert.ok(strongSig.pValue !== null && strongSig.pValue < 0.001);
-  assert.equal(strongSig.method, 'student_t_hac');
+  assert.equal(strongSig.method, 'approximate_asymptotic_hac_student_t');
   console.log(`   PASS: Student-t exact (df9=${pDf9.toFixed(4)}, df19=${pDf19.toFixed(4)}) & HAC paired test verified.`);
 
   // ---------- Regression Test 8: Multiclass 1X2 OvR ECE ----------

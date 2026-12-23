@@ -37,14 +37,41 @@ interface TournamentCandidate {
   perfWeight: number;
 }
 
+interface TournamentFoldMetric {
+  foldIndex: number;
+  label: string;
+  trainStart: string;
+  trainEnd: string;
+  trainSamples: number;
+  validationStart: string;
+  validationEnd: string;
+  validationSamples: number;
+  testStart: string;
+  testEnd: string;
+  testSamples: number;
+  selectedModel: string;
+  ensembleWeights: Record<string, number>;
+  metrics: {
+    bestSingleLogLoss: number;
+    bestSingleBrier: number;
+    bestSingleEce: number;
+    ensembleLogLoss: number;
+    ensembleBrier: number;
+    ensembleEce: number;
+  };
+  evaluationTimestamp: string;
+}
+
 interface TournamentRun {
   id: string;
   sportId: string;
   marketType: string;
   status: string;
   evaluationScheme?: string;
+  inferenceNote?: string;
   eceMethod?: string;
   walkForwardFolds?: number;
+  foldMetrics?: TournamentFoldMetric[];
   sampleSize: number;
   trainSize: number;
   valSize: number;
@@ -58,6 +85,7 @@ interface TournamentRun {
     holdoutLogLoss?: number;
     holdoutBrier?: number;
     beatsBestSingleOnVal?: boolean;
+    holdoutVerified?: boolean;
     promotionEligible?: boolean;
     promoted?: boolean;
     activeModelDeployed?: boolean;
@@ -538,14 +566,20 @@ export function Stage3IntelligenceSection({
             {latestTourn.ensembleReason}
           </div>
         ) : (
-          <div className="space-y-3">
-            <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3 text-xs text-slate-300">
-              <strong className={latestTourn.promotionEligible ? 'text-emerald-300' : 'text-amber-300'}>
-                {latestTourn.promotionEligible
-                  ? 'Eligible Shadow Candidate (Not Auto-Deployed): '
-                  : 'Not Eligible / Standby: '}
-              </strong>
-              {latestTourn.ensembleReason}
+          <div className="space-y-4">
+            <div className="rounded-lg border border-slate-800 bg-[#070D19] p-3 text-xs text-slate-300 space-y-1">
+              <div>
+                <strong className={latestTourn.promotionEligible ? 'text-emerald-300' : 'text-amber-300'}>
+                  {latestTourn.promotionEligible
+                    ? 'Eligible Shadow Candidate (Holdout Verified · Not Deployed): '
+                    : 'Not Eligible / Shadow Standby: '}
+                </strong>
+                {latestTourn.ensembleReason}
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Scheme: <span className="font-mono text-sky-300">{latestTourn.evaluationScheme ?? 'independent_expanding_window_walk_forward_cv'}</span> — each fold selects its model and ensemble weights strictly on that fold&apos;s Validation window and evaluates on a separate subsequent Test window (not post-hoc binning).
+                {latestTourn.inferenceNote ? ` · ${latestTourn.inferenceNote}` : ''}
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left border-collapse">
@@ -557,7 +591,7 @@ export function Stage3IntelligenceSection({
                     <th className="py-2 pr-3 font-medium">Val ECE</th>
                     <th className="py-2 pr-3 font-medium">Holdout LL</th>
                     <th className="py-2 pr-3 font-medium">Overfit Gap</th>
-                    <th className="py-2 pr-3 font-medium">p-value (t-HAC)</th>
+                    <th className="py-2 pr-3 font-medium">p-value (approx. HAC)</th>
                     <th className="py-2 font-medium">BMA Wt</th>
                   </tr>
                 </thead>
@@ -582,6 +616,43 @@ export function Stage3IntelligenceSection({
                 </tbody>
               </table>
             </div>
+            {latestTourn.foldMetrics && latestTourn.foldMetrics.length > 0 && (
+              <div className="pt-2 border-t border-slate-800/70">
+                <div className="text-[11px] font-semibold text-slate-300 mb-2">
+                  Independent Expanding-Window Walk-Forward Folds (Per-Fold Selection &amp; Out-of-Sample Test)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-slate-400">
+                        <th className="py-1.5 pr-3 font-medium">Fold</th>
+                        <th className="py-1.5 pr-3 font-medium">Train / Val / Test</th>
+                        <th className="py-1.5 pr-3 font-medium">Test Window</th>
+                        <th className="py-1.5 pr-3 font-medium">Selected Model</th>
+                        <th className="py-1.5 pr-3 font-medium">Test Best LL</th>
+                        <th className="py-1.5 font-medium">Test Ens LL / Brier</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {latestTourn.foldMetrics.map((fm) => (
+                        <tr key={fm.foldIndex} className="text-slate-200 font-mono">
+                          <td className="py-1.5 pr-3">#{fm.foldIndex}</td>
+                          <td className="py-1.5 pr-3">{fm.trainSamples} / {fm.validationSamples} / {fm.testSamples}</td>
+                          <td className="py-1.5 pr-3 text-slate-400">
+                            {fm.testStart?.slice(0, 10)} → {fm.testEnd?.slice(0, 10)}
+                          </td>
+                          <td className="py-1.5 pr-3 text-sky-300">{fm.selectedModel}</td>
+                          <td className="py-1.5 pr-3">{fm.metrics?.bestSingleLogLoss?.toFixed(4) ?? '—'}</td>
+                          <td className="py-1.5">
+                            {fm.metrics?.ensembleLogLoss?.toFixed(4) ?? '—'} / {fm.metrics?.ensembleBrier?.toFixed(4) ?? '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

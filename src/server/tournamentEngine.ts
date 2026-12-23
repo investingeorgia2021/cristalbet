@@ -446,10 +446,11 @@ export interface TournamentCandidateResult {
   holdoutAccuracy: number;
   overfittingGap: number; // valLogLoss - trainLogLoss (positive means worse on val)
   vsBaselineTStat: number | null;
-  vsBaselinePValue: number | null;
+  vsBaselinePValue: number | null; // FULL unrounded floating-point precision
   vsBaselineDf: number | null;
-  vsBaselineTestMethod: 'student_t_hac' | 'student_t_iid' | 'insufficient_sample' | 'baseline';
-  statisticallySignificant: boolean;
+  vsBaselineTestMethod: 'approximate_asymptotic_hac_student_t' | 'student_t_iid' | 'insufficient_sample' | 'baseline';
+  inferenceNote: string;
+  statisticallySignificant: boolean; // computed strictly from unrounded pValue < 0.05
   bmaWeight: number; // Bayesian model averaging weight from Validation ONLY
   perfWeight: number; // Inverse-Brier performance weight from Validation ONLY
 }
@@ -457,6 +458,27 @@ export interface TournamentCandidateResult {
 export interface WalkForwardFoldMetric {
   foldIndex: number;
   label: string;
+  trainStart: string;
+  trainEnd: string;
+  trainSamples: number;
+  validationStart: string;
+  validationEnd: string;
+  validationSamples: number;
+  testStart: string;
+  testEnd: string;
+  testSamples: number;
+  selectedModel: string;
+  ensembleWeights: Record<string, number>;
+  metrics: {
+    bestSingleLogLoss: number;
+    bestSingleBrier: number;
+    bestSingleEce: number;
+    ensembleLogLoss: number;
+    ensembleBrier: number;
+    ensembleEce: number;
+  };
+  evaluationTimestamp: string;
+  // Backwards-compatible summary aliases reflecting the independent TEST window
   sampleSize: number;
   startTime: string;
   endTime: string;
@@ -471,7 +493,8 @@ export interface ModelTournamentReport {
   sportId: string;
   marketType: string;
   status: 'completed' | 'insufficient_data';
-  evaluationScheme: 'expanding_per_match_walk_forward';
+  evaluationScheme: 'independent_expanding_window_walk_forward_cv';
+  inferenceNote: string;
   eceMethod: 'classwise_ovr_mean' | 'binary_home_win';
   sampleSize: number;
   trainSize: number;
@@ -488,6 +511,25 @@ export interface ModelTournamentReport {
   candidates: TournamentCandidateResult[];
   bestModel: string | null;
   multiclassCalibration: MulticlassCalibrationResult | null;
+  validationSelection: {
+    bestModel: string | null;
+    ensembleWeights: Record<string, number>;
+    valLogLoss: number;
+    valBrier: number;
+    valEce: number;
+    beatsBestSingleOnVal: boolean;
+  };
+  holdoutEvaluation: {
+    holdoutSize: number;
+    ensembleHoldoutLogLoss: number;
+    ensembleHoldoutBrier: number;
+    ensembleHoldoutEce: number;
+    bestSingleHoldoutLogLoss: number | null;
+    bestSingleHoldoutBrier: number | null;
+    baselineHoldoutLogLoss: number | null;
+    passesHoldoutVerification: boolean;
+    reason: string;
+  };
   ensemble: {
     weightsSource: 'validation_only_bma_brier_blend';
     weights: Record<string, number>;
@@ -498,6 +540,7 @@ export interface ModelTournamentReport {
     holdoutBrier: number;
     holdoutEce: number;
     beatsBestSingleOnVal: boolean;
+    holdoutVerified: boolean;
     promotionEligible: boolean;
     promoted: boolean;
     activeModelDeployed: boolean;
@@ -508,18 +551,44 @@ export interface ModelTournamentReport {
   createdAt: string;
 }
 
+export const HAC_INFERENCE_NOTE =
+  'Approximate asymptotic Newey-West HAC inference evaluated against a Student-t reference distribution; not exact finite-sample inference.';
+
 export interface PairedDiffResult {
-  tStat: number | null;
-  pValue: number | null;
+  tStat: number | null; // FULL unrounded floating-point precision
+  pValue: number | null; // FULL unrounded floating-point precision
   df: number | null;
-  standardError: number | null;
+  standardError: number | null; // FULL unrounded floating-point precision
   hacLag: number | null;
-  method: 'student_t_hac' | 'student_t_iid' | 'insufficient_sample';
+  method: 'approximate_asymptotic_hac_student_t' | 'student_t_iid' | 'insufficient_sample';
+  inferenceNote: string;
 }
 
 /**
- * Paired loss-difference hypothesis test using exact two-sided Student-t p-value
- * with Newey-West HAC standard errors to account for temporal autocorrelation.
+ * Determine significance strictly from unrounded p-value (never a display-rounded value).
+ */
+export function isSignificantAtAlpha(
+  pValue: number | null,
+  tStat: number | null,
+  df: number | null,
+  alpha = 0.05
+): boolean {
+  return (
+    tStat !== null &&
+    Number.isFinite(tStat) &&
+    tStat > 0 &&
+    pValue !== null &&
+    Number.isFinite(pValue) &&
+    pValue < alpha &&
+    df !== null &&
+    df >= 19
+  );
+}
+
+/**
+ * Paired loss-difference hypothesis test using approximate/asymptotic Newey-West HAC
+ * standard errors evaluated against a two-sided Student-t reference distribution.
+ * Preserves FULL IEEE-754 precision on tStat, standardError, and pValue — round only in UI.
  * Returns null stats when sample size < minPairs (default 20).
  */
 export function pairedDiffStats(
@@ -530,7 +599,15 @@ export function pairedDiffStats(
   const n = Math.min(lossesA.length, lossesB.length);
   const minPairs = Math.max(10, options?.minPairs ?? 20);
   if (n < minPairs) {
-    return { tStat: null, pValue: null, df: null, standardError: null, hacLag: null, method: 'insufficient_sample' };
+    return {
+      tStat: null,
+      pValue: null,
+      df: null,
+      standardError: null,
+      hacLag: null,
+      method: 'insufficient_sample',
+      inferenceNote: 'Insufficient paired sample size for hypothesis testing.',
+    };
   }
   const diffs: number[] = [];
   for (let i = 0; i < n; i++) diffs.push(lossesB[i] - lossesA[i]); // positive => A has lower loss (better)
@@ -553,37 +630,50 @@ export function pairedDiffStats(
     }
     // Guard against negative finite-sample HAC estimate by falling back to IID sample variance
     if (hacVar <= 0) {
-      hacVar = (centered.reduce((s, c) => s + c * c, 0) / Math.max(1, n - 1));
+      hacVar = centered.reduce((s, c) => s + c * c, 0) / Math.max(1, n - 1);
       hacLag = 0;
     }
   }
 
   const se = Math.sqrt(Math.max(0, hacVar) / n);
   if (!Number.isFinite(se) || se < 1e-12) {
-    return { tStat: null, pValue: null, df: n - 1, standardError: 0, hacLag, method: useHac ? 'student_t_hac' : 'student_t_iid' };
+    return {
+      tStat: null,
+      pValue: null,
+      df: n - 1,
+      standardError: 0,
+      hacLag,
+      method: useHac && hacLag > 0 ? 'approximate_asymptotic_hac_student_t' : 'student_t_iid',
+      inferenceNote: HAC_INFERENCE_NOTE,
+    };
   }
 
   const df = n - 1;
   const tStat = mean / se;
   const pValue = studentTTwoSidedPValue(tStat, df);
   return {
-    tStat: round4(tStat),
-    pValue: round4(pValue),
+    tStat,
+    pValue,
     df,
-    standardError: round4(se),
+    standardError: se,
     hacLag,
-    method: useHac && hacLag > 0 ? 'student_t_hac' : 'student_t_iid',
+    method: useHac && hacLag > 0 ? 'approximate_asymptotic_hac_student_t' : 'student_t_iid',
+    inferenceNote:
+      useHac && hacLag > 0
+        ? HAC_INFERENCE_NOTE
+        : 'Two-sided Student-t test assuming approximately independent paired loss differences.',
   };
 }
 
 /**
- * Strictly chronological Expanding Per-Match Walk-Forward Model Tournament.
+ * Strictly chronological Independent Expanding-Window Walk-Forward Model Tournament.
  * - Zero future/same-timestamp leakage: each match is predicted ONLY from finished matches
  *   with kickoff_at < target.kickoff_at AND available <= target.kickoff_at.
- * - Deterministic chronological ordering with tie-breaking.
- * - Strict 50/25/25 chronological Train / Val / Holdout split with independent minimum sizes.
- * - Final Holdout NEVER influences model ranking, ensemble weights, or eligibility.
- * - Never auto-deploys: distinguishes promotionEligible vs promoted vs activeModelDeployed.
+ * - Independent walk-forward folds strictly inside the non-holdout dev region:
+ *   each fold fits model selection & BMA/inverse-Brier weights ONLY on that fold's Validation window
+ *   and evaluates strictly on that fold's subsequent untouched Test window.
+ * - Final Holdout NEVER influences model ranking, fold metrics, ensemble weights, or tuning.
+ * - Shadow-only mode: NEVER auto-deploys production model.
  */
 export function runModelTournament(params: {
   sportId: string;
@@ -661,7 +751,8 @@ export function runModelTournament(params: {
       sportId: sport,
       marketType,
       status: 'insufficient_data',
-      evaluationScheme: 'expanding_per_match_walk_forward',
+      evaluationScheme: 'independent_expanding_window_walk_forward_cv',
+      inferenceNote: HAC_INFERENCE_NOTE,
       eceMethod,
       sampleSize,
       trainSize,
@@ -673,6 +764,25 @@ export function runModelTournament(params: {
       candidates: [],
       bestModel: null,
       multiclassCalibration: null,
+      validationSelection: {
+        bestModel: null,
+        ensembleWeights: {},
+        valLogLoss: 0,
+        valBrier: 0,
+        valEce: 0,
+        beatsBestSingleOnVal: false,
+      },
+      holdoutEvaluation: {
+        holdoutSize,
+        ensembleHoldoutLogLoss: 0,
+        ensembleHoldoutBrier: 0,
+        ensembleHoldoutEce: 0,
+        bestSingleHoldoutLogLoss: null,
+        bestSingleHoldoutBrier: null,
+        baselineHoldoutLogLoss: null,
+        passesHoldoutVerification: false,
+        reason,
+      },
       ensemble: {
         weightsSource: 'validation_only_bma_brier_blend',
         weights: {},
@@ -683,6 +793,7 @@ export function runModelTournament(params: {
         holdoutBrier: 0,
         holdoutEce: 0,
         beatsBestSingleOnVal: false,
+        holdoutVerified: false,
         promotionEligible: false,
         promoted: false,
         activeModelDeployed: false,
@@ -735,8 +846,7 @@ export function runModelTournament(params: {
     );
   }
 
-  // Strictly expanding per-match walk-forward evaluation
-  // STRICT: kickoff_at < target.kickoff_at (never <=) AND available <= target.kickoff_at
+  // Strictly expanding per-match predictions (kickoff_at < target.kickoff_at AND available <= target.kickoff_at)
   type ObsRec = { kickoffAt: string; actual: 0 | 1 | 2; probsByModel: Record<string, [number, number, number]> };
   const obs: ObsRec[] = [];
   const modelIdsSet = new Set<string>(['uniform_prior', 'home_bias_baseline']);
@@ -747,7 +857,6 @@ export function runModelTournament(params: {
     const targetKoMs = parseTimestampMs(target.kickoff_at);
     if (targetKoMs === null) continue;
 
-    // Exclude same-timestamp siblings AND any row not yet available at targetKoMs
     const prior = allMatches.filter((pm) => {
       const pmKo = parseTimestampMs(pm.kickoff_at);
       if (pmKo === null || pmKo >= targetKoMs) return false;
@@ -838,71 +947,7 @@ export function runModelTournament(params: {
     };
   };
 
-  const baselineVal = evalSplit(valObs, 'home_bias_baseline');
-  const modelIds = Array.from(modelIdsSet).filter((id) =>
-    valObs.every((r) => Boolean(r.probsByModel[id]))
-  );
-  const nonBaselineIds = modelIds.filter((id) => id !== 'uniform_prior' && id !== 'home_bias_baseline');
-
-  // Compute BMA (softmax log-likelihood) & inverse-Brier weights STRICTLY on Validation set
-  const rawValScores = nonBaselineIds.map((id) => {
-    const v = evalSplit(valObs, id);
-    return { id, ll: v.logLoss, brier: v.brier };
-  });
-  const minLl = Math.min(...rawValScores.map((s) => s.ll));
-  const bmaRaw = rawValScores.map((s) => Math.exp(-(s.ll - minLl) * 4));
-  const bmaSum = Math.max(1e-9, bmaRaw.reduce((a, b) => a + b, 0));
-  const invBrierRaw = rawValScores.map((s) => 1 / Math.max(0.05, s.brier));
-  const invBrierSum = Math.max(1e-9, invBrierRaw.reduce((a, b) => a + b, 0));
-
-  const bmaMap: Record<string, number> = {};
-  const perfMap: Record<string, number> = {};
-  const ensembleWeights: Record<string, number> = {};
-  nonBaselineIds.forEach((id, idx) => {
-    bmaMap[id] = round4(bmaRaw[idx] / bmaSum);
-    perfMap[id] = round4(invBrierRaw[idx] / invBrierSum);
-    ensembleWeights[id] = round4(0.5 * (bmaRaw[idx] / bmaSum) + 0.5 * (invBrierRaw[idx] / invBrierSum));
-  });
-
-  const candidates: TournamentCandidateResult[] = modelIds.map((id) => {
-    const tr = evalSplit(trainObs, id);
-    const va = evalSplit(valObs, id);
-    const ho = evalSplit(holdoutObs, id);
-    const sig =
-      id === 'home_bias_baseline'
-        ? { tStat: null, pValue: null, df: null, method: 'baseline' as const }
-        : pairedDiffStats(va.losses, baselineVal.losses, { useHac: true, minPairs: 20 });
-    return {
-      modelId: id,
-      isBaseline: id === 'uniform_prior' || id === 'home_bias_baseline',
-      trainLogLoss: tr.logLoss,
-      valLogLoss: va.logLoss,
-      valBrier: va.brier,
-      valEce: va.ece,
-      valEceMethod: eceMethod,
-      valAccuracy: va.accuracy,
-      holdoutLogLoss: ho.logLoss,
-      holdoutBrier: ho.brier,
-      holdoutEce: ho.ece,
-      holdoutEceMethod: eceMethod,
-      holdoutAccuracy: ho.accuracy,
-      overfittingGap: round4(va.logLoss - tr.logLoss),
-      vsBaselineTStat: sig.tStat,
-      vsBaselinePValue: sig.pValue,
-      vsBaselineDf: sig.df,
-      vsBaselineTestMethod: sig.method,
-      statisticallySignificant:
-        sig.tStat !== null && sig.tStat > 0 && sig.pValue !== null && sig.pValue < 0.05 && sig.df !== null && sig.df >= 19,
-      bmaWeight: bmaMap[id] ?? 0,
-      perfWeight: perfMap[id] ?? 0,
-    };
-  });
-
-  // Sort strictly by Validation Log Loss + Brier (NEVER Accuracy alone, NEVER Holdout!)
-  candidates.sort((a, b) => a.valLogLoss - b.valLogLoss || a.valBrier - b.valBrier);
-  const bestSingle = candidates.find((c) => !c.isBaseline) ?? candidates[0] ?? null;
-
-  const evalEnsemble = (split: ObsRec[]) => {
+  const evalWeightedEnsemble = (split: ObsRec[], weights: Record<string, number>) => {
     let ll = 0;
     let br = 0;
     const calPts: CalibrationPoint[] = [];
@@ -911,7 +956,7 @@ export function runModelTournament(params: {
       let ph = 0;
       let pd = 0;
       let pa = 0;
-      for (const [id, w] of Object.entries(ensembleWeights)) {
+      for (const [id, w] of Object.entries(weights)) {
         const p = r.probsByModel[id];
         if (!p) continue;
         ph += p[0] * w;
@@ -932,46 +977,173 @@ export function runModelTournament(params: {
     return { logLoss: round4(ll / n), brier: round4(br / n), ece, mcRecs };
   };
 
-  const ensVal = evalEnsemble(valObs);
-  const ensHold = evalEnsemble(holdoutObs);
-  const multiclassCalibration = isThreeWay ? evaluateMulticlassCalibration(ensHold.mcRecs, 8) : null;
+  const computeFoldSelection = (validationSlice: ObsRec[], candidateIds: string[]) => {
+    const nonBase = candidateIds.filter((id) => id !== 'uniform_prior' && id !== 'home_bias_baseline');
+    const scores = nonBase.map((id) => {
+      const v = evalSplit(validationSlice, id);
+      return { id, ll: v.logLoss, brier: v.brier };
+    });
+    const minLl = Math.min(...scores.map((s) => s.ll));
+    const bmaRaw = scores.map((s) => Math.exp(-(s.ll - minLl) * 4));
+    const bmaSum = Math.max(1e-9, bmaRaw.reduce((a, b) => a + b, 0));
+    const invBrierRaw = scores.map((s) => 1 / Math.max(0.05, s.brier));
+    const invBrierSum = Math.max(1e-9, invBrierRaw.reduce((a, b) => a + b, 0));
 
-  // Build actual chronological expanding walk-forward fold metrics (never hardcoded fold count!)
-  const numFolds = Math.min(5, Math.max(2, Math.floor(obs.length / 25)));
-  const foldSize = Math.floor(obs.length / numFolds);
+    const bmaMap: Record<string, number> = {};
+    const perfMap: Record<string, number> = {};
+    const weights: Record<string, number> = {};
+    nonBase.forEach((id, idx) => {
+      const bw = bmaRaw[idx] / bmaSum;
+      const pw = invBrierRaw[idx] / invBrierSum;
+      bmaMap[id] = round4(bw);
+      perfMap[id] = round4(pw);
+      weights[id] = round4(0.5 * bw + 0.5 * pw);
+    });
+    const sorted = [...scores].sort((a, b) => a.ll - b.ll || a.brier - b.brier);
+    return { selectedModel: sorted[0]?.id ?? nonBase[0] ?? 'home_bias_baseline', bmaMap, perfMap, weights };
+  };
+
+  const modelIds = Array.from(modelIdsSet).filter((id) =>
+    obs.every((r) => Boolean(r.probsByModel[id]))
+  );
+
+  // ---------------- REAL INDEPENDENT EXPANDING-WINDOW WALK-FORWARD CV ----------------
+  // Strictly isolated within the non-Holdout dev region (obs[0 .. valEnd)).
+  // Each fold fits selectedModel & ensembleWeights ONLY on that fold's Validation window,
+  // and evaluates strictly on that fold's subsequent untouched Test window.
+  const devObs = obs.slice(0, valEnd);
   const foldMetrics: WalkForwardFoldMetric[] = [];
+  const evalTs = new Date().toISOString();
+  const minFoldWin = Math.max(12, Math.floor(devObs.length / 6));
+  const numFolds = Math.max(2, Math.min(4, Math.floor((devObs.length - minFoldWin * 2) / minFoldWin)));
+  const testWinLen = Math.max(12, Math.floor((devObs.length - minFoldWin * 2) / numFolds));
+
   for (let f = 0; f < numFolds; f++) {
-    const start = f * foldSize;
-    const end = f === numFolds - 1 ? obs.length : (f + 1) * foldSize;
-    const slice = obs.slice(start, end);
-    if (slice.length === 0) continue;
-    const bestFold = bestSingle ? evalSplit(slice, bestSingle.modelId) : { logLoss: 0, brier: 0 };
-    const ensFold = evalEnsemble(slice);
+    const fTrainEnd = minFoldWin + f * testWinLen;
+    const fValEnd = fTrainEnd + minFoldWin;
+    const fTestEnd = f === numFolds - 1 ? devObs.length : Math.min(devObs.length, fValEnd + testWinLen);
+    if (fTestEnd <= fValEnd || fValEnd <= fTrainEnd || fTrainEnd <= 0) continue;
+
+    const fTrain = devObs.slice(0, fTrainEnd);
+    const fVal = devObs.slice(fTrainEnd, fValEnd);
+    const fTest = devObs.slice(fValEnd, fTestEnd);
+    if (fTrain.length < 10 || fVal.length < 10 || fTest.length < 10) continue;
+
+    // Fit model choice & ensemble weights strictly on THIS fold's Validation window ONLY
+    const foldFit = computeFoldSelection(fVal, modelIds);
+    const bestTest = evalSplit(fTest, foldFit.selectedModel);
+    const ensTest = evalWeightedEnsemble(fTest, foldFit.weights);
+
     foldMetrics.push({
-      foldIndex: f + 1,
-      label: `Fold ${f + 1} (${slice[0].kickoffAt.slice(0, 10)} → ${slice[slice.length - 1].kickoffAt.slice(0, 10)})`,
-      sampleSize: slice.length,
-      startTime: slice[0].kickoffAt,
-      endTime: slice[slice.length - 1].kickoffAt,
-      bestModelLogLoss: bestFold.logLoss,
-      bestModelBrier: bestFold.brier,
-      ensembleLogLoss: ensFold.logLoss,
-      ensembleBrier: ensFold.brier,
+      foldIndex: foldMetrics.length + 1,
+      label: `Fold ${foldMetrics.length + 1} (Test ${fTest[0].kickoffAt.slice(0, 10)} → ${fTest[fTest.length - 1].kickoffAt.slice(0, 10)})`,
+      trainStart: fTrain[0].kickoffAt,
+      trainEnd: fTrain[fTrain.length - 1].kickoffAt,
+      trainSamples: fTrain.length,
+      validationStart: fVal[0].kickoffAt,
+      validationEnd: fVal[fVal.length - 1].kickoffAt,
+      validationSamples: fVal.length,
+      testStart: fTest[0].kickoffAt,
+      testEnd: fTest[fTest.length - 1].kickoffAt,
+      testSamples: fTest.length,
+      selectedModel: foldFit.selectedModel,
+      ensembleWeights: foldFit.weights,
+      metrics: {
+        bestSingleLogLoss: bestTest.logLoss,
+        bestSingleBrier: bestTest.brier,
+        bestSingleEce: bestTest.ece,
+        ensembleLogLoss: ensTest.logLoss,
+        ensembleBrier: ensTest.brier,
+        ensembleEce: ensTest.ece,
+      },
+      evaluationTimestamp: evalTs,
+      sampleSize: fTest.length,
+      startTime: fTest[0].kickoffAt,
+      endTime: fTest[fTest.length - 1].kickoffAt,
+      bestModelLogLoss: bestTest.logLoss,
+      bestModelBrier: bestTest.brier,
+      ensembleLogLoss: ensTest.logLoss,
+      ensembleBrier: ensTest.brier,
     });
   }
+
+  // ---------------- FINAL VALIDATION SELECTION (NEVER TOUCHES HOLDOUT) ----------------
+  const baselineVal = evalSplit(valObs, 'home_bias_baseline');
+  const baselineHold = evalSplit(holdoutObs, 'home_bias_baseline');
+  const finalValFit = computeFoldSelection(valObs, modelIds);
+  const ensembleWeights = finalValFit.weights;
+
+  const candidates: TournamentCandidateResult[] = modelIds.map((id) => {
+    const tr = evalSplit(trainObs, id);
+    const va = evalSplit(valObs, id);
+    const ho = evalSplit(holdoutObs, id);
+    const sig =
+      id === 'home_bias_baseline'
+        ? {
+            tStat: null,
+            pValue: null,
+            df: null,
+            method: 'baseline' as const,
+            inferenceNote: 'Reference baseline model.',
+          }
+        : pairedDiffStats(va.losses, baselineVal.losses, { useHac: true, minPairs: 20 });
+    return {
+      modelId: id,
+      isBaseline: id === 'uniform_prior' || id === 'home_bias_baseline',
+      trainLogLoss: tr.logLoss,
+      valLogLoss: va.logLoss,
+      valBrier: va.brier,
+      valEce: va.ece,
+      valEceMethod: eceMethod,
+      valAccuracy: va.accuracy,
+      holdoutLogLoss: ho.logLoss,
+      holdoutBrier: ho.brier,
+      holdoutEce: ho.ece,
+      holdoutEceMethod: eceMethod,
+      holdoutAccuracy: ho.accuracy,
+      overfittingGap: round4(va.logLoss - tr.logLoss),
+      vsBaselineTStat: sig.tStat,
+      vsBaselinePValue: sig.pValue, // FULL unrounded precision
+      vsBaselineDf: sig.df,
+      vsBaselineTestMethod: sig.method,
+      inferenceNote: sig.inferenceNote,
+      statisticallySignificant: isSignificantAtAlpha(sig.pValue, sig.tStat, sig.df, 0.05),
+      bmaWeight: finalValFit.bmaMap[id] ?? 0,
+      perfWeight: finalValFit.perfMap[id] ?? 0,
+    };
+  });
+
+  // Sort strictly by Validation Log Loss + Brier (NEVER Accuracy alone, NEVER Holdout!)
+  candidates.sort((a, b) => a.valLogLoss - b.valLogLoss || a.valBrier - b.valBrier);
+  const bestSingle = candidates.find((c) => !c.isBaseline) ?? candidates[0] ?? null;
+
+  const ensVal = evalWeightedEnsemble(valObs, ensembleWeights);
+  const ensHold = evalWeightedEnsemble(holdoutObs, ensembleWeights);
+  const multiclassCalibration = isThreeWay ? evaluateMulticlassCalibration(ensHold.mcRecs, 8) : null;
 
   const beatsBestSingle =
     Boolean(bestSingle) &&
     ensVal.logLoss < bestSingle!.valLogLoss &&
     ensVal.brier < bestSingle!.valBrier;
 
+  // One-shot final Holdout verification gate (Holdout never alters selection or weights!)
+  const holdoutDegradationLimit = 0.15;
+  const passesHoldoutVerification =
+    ensHold.logLoss <= baselineHold.logLoss &&
+    ensHold.logLoss <= ensVal.logLoss + holdoutDegradationLimit;
+
+  const holdoutReason = passesHoldoutVerification
+    ? `Holdout verified: ensemble Log Loss (${ensHold.logLoss}) <= baseline (${baselineHold.logLoss}) and degradation vs Val (${round4(ensHold.logLoss - ensVal.logLoss)}) <= ${holdoutDegradationLimit}.`
+    : `Holdout verification FAILED: ensemble Log Loss (${ensHold.logLoss}) vs baseline (${baselineHold.logLoss}) / Val (${ensVal.logLoss}, max allowed degradation +${holdoutDegradationLimit}). Candidate not marked verified.`;
+
   const promotionEligible =
     beatsBestSingle &&
+    passesHoldoutVerification &&
     trainObs.length >= minTrainSize &&
     valObs.length >= minValSize &&
     holdoutObs.length >= minHoldoutSize;
 
-  // Tournament evaluation NEVER silently modifies active production model
+  // Shadow-only mode: NEVER auto-deploys to production
   const promoted = false;
   const activeModelDeployed = false;
   const deploymentStatus: 'not_deployed' | 'shadow_candidate' = promotionEligible
@@ -982,17 +1154,23 @@ export function runModelTournament(params: {
   if (bestSingle && bestSingle.overfittingGap > 0.15) {
     warnings.push(`Possible overfitting detected on ${bestSingle.modelId} (val-train log-loss gap = +${bestSingle.overfittingGap}).`);
   }
+  if (!passesHoldoutVerification) {
+    warnings.push(holdoutReason);
+  }
 
   const ensembleReason = promotionEligible
-    ? `Promotion-eligible shadow candidate: Ensemble beat ${bestSingle!.modelId} on Validation Log Loss (${ensVal.logLoss} < ${bestSingle!.valLogLoss}) and Brier (${ensVal.brier} < ${bestSingle!.valBrier}). Not auto-deployed to active production model.`
-    : `Not promotion-eligible: did not strictly beat best single model (${bestSingle?.modelId ?? 'none'}) on both Validation Log Loss and Brier.`;
+    ? `Promotion-eligible shadow candidate: beat ${bestSingle!.modelId} on Validation (LL ${ensVal.logLoss} < ${bestSingle!.valLogLoss}, Brier ${ensVal.brier} < ${bestSingle!.valBrier}) and passed independent Holdout verification. Shadow-only: not auto-deployed.`
+    : !beatsBestSingle
+    ? `Not promotion-eligible: did not strictly beat best single model (${bestSingle?.modelId ?? 'none'}) on both Validation Log Loss and Brier.`
+    : `Not promotion-eligible: beat best single model on Validation, but ${holdoutReason}`;
 
   const report: ModelTournamentReport = {
     id: null,
     sportId: sport,
     marketType,
     status: 'completed',
-    evaluationScheme: 'expanding_per_match_walk_forward',
+    evaluationScheme: 'independent_expanding_window_walk_forward_cv',
+    inferenceNote: HAC_INFERENCE_NOTE,
     eceMethod,
     sampleSize: obs.length,
     trainSize: trainObs.length,
@@ -1004,6 +1182,25 @@ export function runModelTournament(params: {
     candidates,
     bestModel: bestSingle?.modelId ?? null,
     multiclassCalibration,
+    validationSelection: {
+      bestModel: bestSingle?.modelId ?? null,
+      ensembleWeights,
+      valLogLoss: ensVal.logLoss,
+      valBrier: ensVal.brier,
+      valEce: ensVal.ece,
+      beatsBestSingleOnVal: beatsBestSingle,
+    },
+    holdoutEvaluation: {
+      holdoutSize: holdoutObs.length,
+      ensembleHoldoutLogLoss: ensHold.logLoss,
+      ensembleHoldoutBrier: ensHold.brier,
+      ensembleHoldoutEce: ensHold.ece,
+      bestSingleHoldoutLogLoss: bestSingle?.holdoutLogLoss ?? null,
+      bestSingleHoldoutBrier: bestSingle?.holdoutBrier ?? null,
+      baselineHoldoutLogLoss: baselineHold.logLoss,
+      passesHoldoutVerification,
+      reason: holdoutReason,
+    },
     ensemble: {
       weightsSource: 'validation_only_bma_brier_blend',
       weights: ensembleWeights,
@@ -1014,6 +1211,7 @@ export function runModelTournament(params: {
       holdoutBrier: ensHold.brier,
       holdoutEce: ensHold.ece,
       beatsBestSingleOnVal: beatsBestSingle,
+      holdoutVerified: passesHoldoutVerification,
       promotionEligible,
       promoted,
       activeModelDeployed,
@@ -1049,9 +1247,12 @@ export function runModelTournament(params: {
       ensembleReason,
       JSON.stringify({
         evaluationScheme: report.evaluationScheme,
+        inferenceNote: report.inferenceNote,
         eceMethod: report.eceMethod,
         walkForwardFolds: report.walkForwardFolds,
         foldMetrics: report.foldMetrics,
+        validationSelection: report.validationSelection,
+        holdoutEvaluation: report.holdoutEvaluation,
         holdoutSize: holdoutObs.length,
         ensembleHoldout: { logLoss: ensHold.logLoss, brier: ensHold.brier, ece: ensHold.ece },
         multiclassCalibration,
@@ -1081,9 +1282,12 @@ export function listModelTournaments(options?: { sportId?: string; limit?: numbe
   return rows.map((r) => {
     const holdoutSummary = JSON.parse(String(r.holdout_summary_json || '{}')) as {
       evaluationScheme?: string;
+      inferenceNote?: string;
       eceMethod?: string;
       walkForwardFolds?: number;
       foldMetrics?: WalkForwardFoldMetric[];
+      validationSelection?: ModelTournamentReport['validationSelection'] | null;
+      holdoutEvaluation?: ModelTournamentReport['holdoutEvaluation'] | null;
       multiclassCalibration?: MulticlassCalibrationResult | null;
     };
     return {
@@ -1091,10 +1295,13 @@ export function listModelTournaments(options?: { sportId?: string; limit?: numbe
       sportId: String(r.sport_id),
       marketType: String(r.market_type),
       status: String(r.status),
-      evaluationScheme: holdoutSummary.evaluationScheme ?? 'expanding_per_match_walk_forward',
+      evaluationScheme: holdoutSummary.evaluationScheme ?? 'independent_expanding_window_walk_forward_cv',
+      inferenceNote: holdoutSummary.inferenceNote ?? HAC_INFERENCE_NOTE,
       eceMethod: holdoutSummary.eceMethod ?? 'binary_home_win',
       walkForwardFolds: holdoutSummary.walkForwardFolds ?? (holdoutSummary.foldMetrics?.length ?? 0),
       foldMetrics: holdoutSummary.foldMetrics ?? [],
+      validationSelection: holdoutSummary.validationSelection ?? null,
+      holdoutEvaluation: holdoutSummary.holdoutEvaluation ?? null,
       multiclassCalibration: holdoutSummary.multiclassCalibration ?? null,
       sampleSize: Number(r.sample_size),
       trainSize: Number(r.train_size),

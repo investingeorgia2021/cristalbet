@@ -75,18 +75,66 @@ interface HistRow {
 }
 
 /**
- * Parse ISO-8601 or SQLite CURRENT_TIMESTAMP ('YYYY-MM-DD HH:MM:SS') strictly as UTC ms.
+ * Deterministically parse timestamps strictly as UTC milliseconds regardless of server TZ.
+ * - ISO-8601 with explicit timezone ('Z' or '±HH:MM' / '±HHMM'): respected as written.
+ * - ISO-8601 without timezone ('YYYY-MM-DDTHH:MM[:SS[.sss]]'): ALWAYS interpreted as UTC.
+ * - SQLite datetime ('YYYY-MM-DD HH:MM[:SS[.sss]]'): ALWAYS interpreted as UTC.
+ * - Date-only ('YYYY-MM-DD'): ALWAYS interpreted as UTC midnight.
+ * - Invalid formats or impossible calendar dates (e.g. Feb 30, month 13): returns null.
  */
 export function parseTimestampMs(raw: string | null | undefined): number | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const normalized =
-    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)
-      ? `${trimmed.replace(' ', 'T')}Z`
-      : trimmed;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
+
+  const isValidYmd = (y: number, m: number, d: number): boolean => {
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const probe = new Date(Date.UTC(y, m - 1, d));
+    return probe.getUTCFullYear() === y && probe.getUTCMonth() === m - 1 && probe.getUTCDate() === d;
+  };
+
+  // Date-only: YYYY-MM-DD
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnly) {
+    const [, ys, ms, ds] = dateOnly;
+    const y = Number(ys);
+    const m = Number(ms);
+    const d = Number(ds);
+    if (!isValidYmd(y, m, d)) return null;
+    return Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  }
+
+  // Full datetime with optional fractional seconds and optional timezone offset
+  const dtMatch = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(
+    trimmed
+  );
+  if (!dtMatch) return null;
+
+  const [, ys, ms, ds, hs, mins, secs = '0', frac = '0', tz] = dtMatch;
+  const y = Number(ys);
+  const m = Number(ms);
+  const d = Number(ds);
+  const hh = Number(hs);
+  const mm = Number(mins);
+  const ss = Number(secs);
+  if (!isValidYmd(y, m, d) || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+    return null;
+  }
+
+  const msPart = Number((frac + '000').slice(0, 3));
+  const baseUtcMs = Date.UTC(y, m - 1, d, hh, mm, ss, msPart);
+
+  if (!tz || tz.toUpperCase() === 'Z') {
+    return baseUtcMs;
+  }
+
+  const sign = tz[0] === '+' ? 1 : -1;
+  const digits = tz.slice(1).replace(':', '');
+  const offH = Number(digits.slice(0, 2));
+  const offM = Number(digits.slice(2, 4));
+  if (offH > 23 || offM > 59) return null;
+  // Convert local offset time to UTC: e.g. 12:00+04:00 == 08:00Z
+  return baseUtcMs - sign * (offH * 60 + offM) * 60_000;
 }
 
 export interface AvailabilityInput {
